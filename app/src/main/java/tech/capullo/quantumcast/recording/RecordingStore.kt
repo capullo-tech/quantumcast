@@ -15,8 +15,11 @@ import java.time.format.DateTimeFormatter
  * Files are written raw (exactly what the station sends), so a file is valid up to its last
  * write - there is nothing to finalize, and a killed process leaves a playable recording.
  *
- * Rotation only ever touches files this app created (names in the index), so a user-picked
- * folder's other contents are safe, and never a file still being written.
+ * Rotation only ever touches the app's own recordings, and never a file still being written. In
+ * the app's own folder every file is a recording: only this app writes there, so a file needs no
+ * index entry to be listed and rotated, and a reset index (see `replaceCorruptStore`) loses none.
+ * In a user-picked folder only the files named in the index are ours, so its other contents are
+ * safe.
  */
 class RecordingStore(private val context: Context, private val treeUri: Uri?) {
 
@@ -25,14 +28,23 @@ class RecordingStore(private val context: Context, private val treeUri: Uri?) {
     fun internalDir(): File = File(context.getExternalFilesDir(null) ?: context.filesDir, "Recordings")
         .apply { mkdirs() }
 
-    /** Every file in the folder that the index says is ours, newest first. */
+    /** The recordings in the folder, newest first: see the class comment for which files those are. */
     fun list(index: Map<String, RecMeta>, active: Set<String>): List<RecordingFile> {
-        val all = if (treeUri == null) listInternal(index, active) else listTree(index, active)
+        val all = if (treeUri == null) listInternal(index, active) else listTree(treeUri, active) { index[it] }.orEmpty()
         return all.sortedByDescending { it.lastModified }
     }
 
+    /**
+     * The names in the picked folder that have the form [create] gives a recording, or null when
+     * the folder cannot be read (or is the app's own). For re-adoption after an index reset, the
+     * one time the index cannot say which files are ours.
+     */
+    fun recordingNames(): List<String>? = treeUri
+        ?.let { tree -> listTree(tree, emptySet()) { name -> RecMeta().takeIf { stationFromName(name) != null } } }
+        ?.map { it.name }
+
     private fun listInternal(index: Map<String, RecMeta>, active: Set<String>): List<RecordingFile> = internalDir().listFiles().orEmpty()
-        .filter { it.isFile && it.name in index }
+        .filter { it.isFile }
         .map { f ->
             RecordingFile(
                 name = f.name,
@@ -44,8 +56,8 @@ class RecordingStore(private val context: Context, private val treeUri: Uri?) {
             )
         }
 
-    private fun listTree(index: Map<String, RecMeta>, active: Set<String>): List<RecordingFile> {
-        val tree = treeUri ?: return emptyList()
+    /** The children of [tree] that [meta] knows (non-null); null when the folder cannot be read. */
+    private fun listTree(tree: Uri, active: Set<String>, meta: (String) -> RecMeta?): List<RecordingFile>? = runCatching {
         val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
         val cols = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -53,29 +65,29 @@ class RecordingStore(private val context: Context, private val treeUri: Uri?) {
             DocumentsContract.Document.COLUMN_SIZE,
             DocumentsContract.Document.COLUMN_LAST_MODIFIED,
         )
-        val out = mutableListOf<RecordingFile>()
-        runCatching {
-            context.contentResolver.query(children, cols, null, null, null)?.use { c ->
+        val cursor = context.contentResolver.query(children, cols, null, null, null) ?: error("the provider returned no cursor")
+        cursor.use { c ->
+            buildList {
                 while (c.moveToNext()) {
                     val name = c.getString(1) ?: continue
-                    if (name !in index) continue
-                    out += RecordingFile(
-                        name = name,
-                        uri = DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0)),
-                        size = c.getLong(2),
-                        lastModified = c.getLong(3),
-                        meta = index[name] ?: RecMeta(),
-                        inProgress = name in active,
+                    add(
+                        RecordingFile(
+                            name = name,
+                            uri = DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0)),
+                            size = c.getLong(2),
+                            lastModified = c.getLong(3),
+                            meta = meta(name) ?: continue,
+                            inProgress = name in active,
+                        ),
                     )
                 }
             }
-        }.onFailure { Log.w(TAG, "list folder failed (permission revoked?)", it) }
-        return out
-    }
+        }
+    }.onFailure { Log.w(TAG, "list folder failed (permission revoked?)", it) }.getOrNull()
 
     /** Creates a new file and opens it for writing. Returns the final display name and stream. */
     fun create(station: String, ext: String, mime: String, startedAt: LocalDateTime): Pair<String, OutputStream> {
-        val base = "${sanitize(station)}_${startedAt.format(STAMP)}"
+        val base = baseName(station, startedAt)
         return if (treeUri == null) {
             val dir = internalDir()
             var f = File(dir, "$base.$ext")
@@ -130,5 +142,17 @@ class RecordingStore(private val context: Context, private val treeUri: Uri?) {
 
         fun sanitize(name: String): String = name.replace(Regex("""[\\/:*?"<>|\p{Cntrl}]"""), "").replace(Regex("""\s+"""), " ")
             .trim().take(60).ifEmpty { "Station" }
+
+        /** The name [create] gives a recording, without the extension. */
+        internal fun baseName(station: String, startedAt: LocalDateTime): String = "${sanitize(station)}_${startedAt.format(STAMP)}"
+
+        /**
+         * [baseName], then what tells a second file of the same minute apart ("_2" from [create]
+         * in the app's own folder, " (1)" from a SAF provider), then an extension.
+         */
+        private val RECORDING_NAME = Regex("""(.+)_\d{4}-\d{2}-\d{2}_\d{4}(?:_\d+| \(\d+\))?\.\w+""")
+
+        /** The station part of a file name that [create] made, as [sanitize] left it; null for any other name. */
+        fun stationFromName(name: String): String? = RECORDING_NAME.matchEntire(name)?.groupValues?.get(1)
     }
 }

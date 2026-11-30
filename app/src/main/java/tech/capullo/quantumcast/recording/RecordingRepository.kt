@@ -3,6 +3,7 @@ package tech.capullo.quantumcast.recording
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.util.Log
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
@@ -13,12 +14,16 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -175,7 +180,45 @@ class RecordingRepository @Inject constructor(@ApplicationContext private val co
 
     fun activeFileNames(): Set<String> = _active.value.values.map { it.fileName }.filter { it.isNotEmpty() }.toSet()
 
-    suspend fun store(): RecordingStore = RecordingStore(context, current().treeUri)
+    suspend fun store(): RecordingStore {
+        restoreFolderFromGrant()
+        return RecordingStore(context, current().treeUri)
+    }
+
+    /** Keeps [restoreFolderFromGrant] and [setFolder] apart: both decide from the folder and the grants. */
+    private val folderGate = Mutex()
+    private var folderRestoreDone = false
+
+    /**
+     * A reset store (see [replaceCorruptStore]) has lost the folder URI and the index, but not the
+     * SAF grant, which only [setFolder] releases. So "no folder, but a grant" means the store was
+     * reset. Without this, new recordings would go to the app's own folder from then on, and the
+     * old ones would be out of the list and of the size cap. It sets the folder again and indexes
+     * the files in it that are named like recordings ([RecordingStore.stationFromName]): the
+     * folder is the user's, and rotation deletes what the index names, so nothing else may get in.
+     * Once per process, because a reset can only happen when the store is first read.
+     */
+    private suspend fun restoreFolderFromGrant() = folderGate.withLock {
+        if (folderRestoreDone) return@withLock
+        folderRestoreDone = true
+        if (current().folderUri.isNotEmpty()) return@withLock
+        // setFolder leaves one grant at most. The newest, should an older build have left more.
+        val tree = context.contentResolver.persistedUriPermissions
+            .filter { it.isReadPermission && it.isWritePermission }
+            .maxByOrNull { it.persistedTime }?.uri ?: return@withLock
+        val names = withContext(Dispatchers.IO) { RecordingStore(context, tree).recordingNames() }
+        if (names == null) {
+            Log.w(TAG, "the recording folder has a grant but cannot be read, staying on the app's own folder")
+            return@withLock
+        }
+        val saved = write { p ->
+            p[Keys.FOLDER] = tree.toString()
+            val index = p.decode(Keys.FILES, emptyMap<String, RecMeta>())
+            p[Keys.FILES] = json.encodeToString(names.associateWith { RecMeta() } + index)
+        }
+        Log.i(TAG, "recording folder restored from its grant, ${names.size} recordings indexed again (saved=$saved)")
+        if (saved) filesChanged()
+    }
 
     // --- edits ---
 
@@ -184,17 +227,23 @@ class RecordingRepository @Inject constructor(@ApplicationContext private val co
 
     suspend fun setCapMb(mb: Int) = write { it[Keys.CAP_MB] = mb.coerceAtLeast(0) }
 
-    /** null = back to the app's own folder. Takes/releases the persistable SAF grant. */
-    suspend fun setFolder(uri: Uri?) {
+    /**
+     * null = back to the app's own folder. Takes the persistable SAF grant of the new folder and
+     * releases every other one, so the only grant held is the current folder's:
+     * [restoreFolderFromGrant] depends on that.
+     */
+    suspend fun setFolder(uri: Uri?) = folderGate.withLock {
         val old = current().treeUri
         val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         if (uri != null) context.contentResolver.takePersistableUriPermission(uri, flags)
         if (!write { it[Keys.FOLDER] = uri?.toString() ?: "" }) {
             // Not saved: recordings still go to the old folder, so it keeps its grant.
             if (uri != null && uri != old) runCatching { context.contentResolver.releasePersistableUriPermission(uri, flags) }
-            return
+            return@withLock
         }
-        if (old != null && old != uri) runCatching { context.contentResolver.releasePersistableUriPermission(old, flags) }
+        context.contentResolver.persistedUriPermissions.map { it.uri }.filter { it != uri }.forEach {
+            runCatching { context.contentResolver.releasePersistableUriPermission(it, flags) }
+        }
         filesChanged()
     }
 
@@ -253,6 +302,7 @@ class RecordingRepository @Inject constructor(@ApplicationContext private val co
     }
 
     companion object {
+        private const val TAG = "RecordingRepository"
         const val MIN_SPEED = 0.5f
         const val MAX_SPEED = 4f
     }
