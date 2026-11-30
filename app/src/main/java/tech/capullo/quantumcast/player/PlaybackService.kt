@@ -28,8 +28,11 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -965,6 +968,31 @@ class PlaybackService : Service() {
 
     private var bufferingTimeoutJob: Job? = null
 
+    // What the engine's data source received since the last start (see startBufferingTimeout).
+    private val loadProgress = LoadProgress { SystemClock.elapsedRealtime() }
+    private val loadProgressListener = object : TransferListener {
+        override fun onTransferInitializing(
+            source: DataSource,
+            dataSpec: DataSpec,
+            isNetwork: Boolean,
+        ) {}
+
+        override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
+            loadProgress.onConnection()
+        }
+
+        override fun onBytesTransferred(
+            source: DataSource,
+            dataSpec: DataSpec,
+            isNetwork: Boolean,
+            bytesTransferred: Int,
+        ) {
+            loadProgress.onBytes(bytesTransferred)
+        }
+
+        override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+    }
+
     private val serviceJob = SupervisorJob()
     private val scope = CoroutineScope(Dispatchers.IO + serviceJob)
 
@@ -1013,6 +1041,15 @@ class PlaybackService : Service() {
 
         // How long playback stays paused before the local speaker is released.
         private const val RELEASE_SPEAKER_AFTER_PAUSE_MS = 30_000L
+
+        /** A station that is starting is given up as unreachable when [LoadProgress] saw no
+         *  progress for this long. 15 s is the value this timeout always had; it was never
+         *  measured. Until 2026-11 it counted from the start of the load, so it also failed a
+         *  station that was still loading, and the retry then started that load again (OnePlus 3,
+         *  2026-11-28: two AAC stations that needed more than 15 s, 2 of 2 attempts each). Keep it
+         *  above the data source's 10 s read timeout, or one stalled read fails a station before
+         *  ExoPlayer's own reconnect can save it. */
+        private const val BUFFERING_STALL_MS = 15_000L
 
         /** Backoff bounds for restarting a local snapclient that exited on its own. Starts short
          *  so a one-off native fault is invisible, and caps so a genuinely broken device (missing
@@ -1626,7 +1663,9 @@ class PlaybackService : Service() {
                 setConstantBitrateSeekingAlwaysEnabled(true)
             }
         }
-        val mediaSourceFactory = DefaultMediaSourceFactory(DefaultDataSource.Factory(this, http), extractors)
+        val dataSources = DefaultDataSource.Factory(this, http)
+            .setTransferListener(loadProgressListener)
+        val mediaSourceFactory = DefaultMediaSourceFactory(dataSources, extractors)
             // Generous retries ≈ VLC's --http-reconnect for flaky radio streams
             .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(8))
         val loadControl = DefaultLoadControl.Builder()
@@ -1956,11 +1995,20 @@ class PlaybackService : Service() {
         }
     }
 
-    private fun startBufferingTimeout(timeoutMs: Long = 15_000L) {
+    // Fails a station that does not start. The time counts from the last progress of the load,
+    // not from its start: a slow station that still sends data keeps loading. While a playlist
+    // URL is resolved there is no load yet, so that phase gets BUFFERING_STALL_MS in total.
+    private fun startBufferingTimeout() {
         bufferingTimeoutJob?.cancel()
+        loadProgress.restart()
         bufferingTimeoutJob = scope.launch {
-            delay(timeoutMs)
-            Log.w(TAG, "Buffering timeout - station unreachable")
+            while (true) {
+                val leftMs = BUFFERING_STALL_MS - loadProgress.quietMs()
+                if (leftMs <= 0) break
+                delay(leftMs)
+            }
+            val seconds = BUFFERING_STALL_MS / 1000
+            Log.w(TAG, "Buffering timeout - no data for $seconds s, station unreachable")
             _state.update { it.copy(isPlaying = false, isBuffering = false, bufferingPercent = 0f, icyTitle = "") }
             onStationError?.invoke()
         }
