@@ -113,11 +113,20 @@
             </intent-filter>
         </activity>
 
-        <!-- VLC-based playback + Snapcast lifecycle service -->
+        <!-- VLC-based playback + Snapcast lifecycle service.
+             stopWithTask: a swipe-away ends the broadcast. The system stops the service and
+             onDestroy does the teardown, instead of the service doing it in onTaskRemoved. That
+             callback arrives as a start item, and ColorOS kills the process a few ms after the
+             swipe, before the item is done. ActivityManager then kept the item as a pending
+             start and started the app again 1 s later only to deliver it, START_NOT_STICKY or
+             not (OPPO PFFM10, ColorOS 15, 2026-11-30: `Delivered Starts`, then `Pending Starts`
+             with nextRestartTime=+976ms in `dumpsys activity services`, 2 of 2 swipes). With
+             this flag no start item exists, so nothing is pending at the kill. -->
         <service
             android:name=".player.PlaybackService"
             android:exported="false"
-            android:foregroundServiceType="mediaPlayback" />
+            android:foregroundServiceType="mediaPlayback"
+            android:stopWithTask="true" />
 
         <!-- Station recording: own service so it never touches the audio engine and survives
              task removal. mediaPlayback has no runtime cap (closest type to a radio DVR). -->

@@ -2771,12 +2771,8 @@ class PlaybackService : Service() {
         }
     }
 
-    override fun onTaskRemoved(rootIntent: Intent?) {
-        stop()
-        stopSelf()
-        super.onTaskRemoved(rootIntent)
-    }
-
+    // Also the end of a swipe-away: the manifest sets stopWithTask, so the system stops the
+    // service at task removal and onTaskRemoved is never called.
     override fun onDestroy() {
         stop()
         // Explicitly, not via the collector: cancelling `scope` below kills the collector, so
@@ -2788,6 +2784,12 @@ class PlaybackService : Service() {
         mediaSession = null
         serviceJob.cancel()
         scope.cancel()
+        // Last, after everything that can still post it: stop() above refreshes the notification,
+        // which is right while the service lives. Here the system has already taken the
+        // foreground notification away, so that refresh left a plain one that nothing removed,
+        // and an empty "QuantumCast" player card stayed in the shade after a swipe-away
+        // (OnePlus 3, Android 11, 2026-11-30, also before stopWithTask).
+        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIFICATION_ID)
         super.onDestroy()
     }
 }
