@@ -769,10 +769,9 @@ private fun StoreResetDialog(vm: RadioViewModel) {
             ).takeIf { settings.resetNotice },
         (
             "QuantumCast could not read its recording data, because the file was damaged. " +
-                "The schedules, the recording folder, the size limit and the playback " +
-                "positions are at their defaults again. The recorded files are still in " +
-                "their folder, but the Recordings list does not show them. " +
-                "Use a file manager to open them."
+                "The schedules, the size limit and the playback positions are at their " +
+                "defaults again. The recorded files are not affected. If the Recordings " +
+                "list does not show a file, use a file manager to open it."
             ).takeIf { recordingPrefs?.resetNotice == true },
     )
     if (lost.isEmpty()) return

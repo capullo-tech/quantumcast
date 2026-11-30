@@ -163,7 +163,7 @@ class RecordingService : Service() {
                         }
                         if (fileName.isNotEmpty()) {
                             val store = repo.store()
-                            store.list(mapOf(fileName to RecMeta()), emptySet()).firstOrNull()?.let { store.delete(it) }
+                            store.list(mapOf(fileName to RecMeta()), emptySet()).firstOrNull { it.name == fileName }?.let { store.delete(it) }
                             repo.unindexFiles(listOf(fileName))
                         }
                     } else if (fileName.isNotEmpty() && rec != null) {

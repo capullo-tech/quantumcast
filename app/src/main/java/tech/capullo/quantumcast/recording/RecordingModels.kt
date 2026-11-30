@@ -66,8 +66,8 @@ data class RecordingFile(
 ) {
     val kbps: Int get() = meta.kbps
 
-    /** Station name; falls back to the file name for files recorded before metadata existed. */
-    val stationName: String get() = meta.station.ifEmpty { name.substringBeforeLast('.').substringBeforeLast('_').substringBeforeLast('_') }
+    /** Station name; from the file name when the index does not know the file (it was reset). */
+    val stationName: String get() = meta.station.ifEmpty { RecordingStore.stationFromName(name) ?: name.substringBeforeLast('.') }
 
     /** Recording start; falls back to the file's own timestamp. */
     val startedAt: Long get() = meta.startedAt.takeIf { it > 0 } ?: lastModified
