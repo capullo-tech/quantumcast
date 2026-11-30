@@ -1613,11 +1613,19 @@ class PlaybackService : Service() {
             .setConnectTimeoutMs(10_000)
             .setReadTimeoutMs(10_000)
             .setUserAgent("QuantumCast")
-        // Constant-bitrate seeking: recordings are raw MP3/ADTS with no seek index. Live streams
-        // are unseekable either way, so this only matters for recordings.
-        val extractors = DefaultExtractorsFactory()
-            .setConstantBitrateSeekingEnabled(true)
-            .setConstantBitrateSeekingAlwaysEnabled(true)
+        // Constant-bitrate seeking is for recordings only: they are raw MP3/ADTS with no seek index,
+        // and a SAF document may report no length, hence ALWAYS. A live station gets neither flag.
+        // It cannot seek either way, and with ALWAYS Media3 1.9.0's AdtsExtractor peeks 1000 ADTS
+        // frames before the first sample (23 s of audio at 44.1 kHz, 46 s for HE-AAC at 22.05 kHz),
+        // so AAC stations ran into the buffering timeout (OnePlus 3, 2026-11-28: 2 of 2 attempts
+        // on two AAC stations, while MP3 stations started in 4.5 to 6 s). The plain flag is left
+        // out too: it starts the same peek when a server sends a Content-Length for a live stream.
+        val extractors = DefaultExtractorsFactory().apply {
+            if (_state.value.mediaMode) {
+                setConstantBitrateSeekingEnabled(true)
+                setConstantBitrateSeekingAlwaysEnabled(true)
+            }
+        }
         val mediaSourceFactory = DefaultMediaSourceFactory(DefaultDataSource.Factory(this, http), extractors)
             // Generous retries ≈ VLC's --http-reconnect for flaky radio streams
             .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(8))
