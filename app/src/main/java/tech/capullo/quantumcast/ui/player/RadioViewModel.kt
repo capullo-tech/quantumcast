@@ -1471,7 +1471,11 @@ class RadioViewModel @Inject constructor(
                     _sleepTimerSecondsRemaining.value = remaining
                     if (remaining <= 0) {
                         _sleepTimerActive.value = false
-                        playbackService?.pause()
+                        // As the Pause button: the song detection stops, a failing station is
+                        // held, the rotation waits. Not on a phone that listens to another one's
+                        // broadcast: pause() there pauses it for every listener, and a timer
+                        // of one listener doing that has not been decided.
+                        if (_snapclientHost.value.isEmpty()) pause() else playbackService?.pause()
                         return@launch
                     }
                     delay(1000)
