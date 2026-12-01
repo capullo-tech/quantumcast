@@ -1372,11 +1372,10 @@ class RadioViewModel @Inject constructor(
             settingsRepo.setSnapserverFixedPort(v)
         }
     }
+
+    /** The service takes the new name from the `customNameJob` collector, as for every change. */
     fun setCustomServerName(v: String) {
-        viewModelScope.launch {
-            settingsRepo.setCustomServerName(v)
-            playbackService?.updateCustomServerName(v)
-        }
+        viewModelScope.launch { settingsRepo.setCustomServerName(v) }
     }
 
     // --- Shazam ---
