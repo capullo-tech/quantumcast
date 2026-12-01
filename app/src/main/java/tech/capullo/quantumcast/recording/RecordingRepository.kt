@@ -45,7 +45,10 @@ private val Context.recordingStore: DataStore<Preferences> by preferencesDataSto
 /** What we know about a recording file. Its presence in the index is also the ownership mark rotation obeys. */
 @Serializable
 data class RecMeta(
-    /** Measured while recording (0 = unknown / still recording). */
+    /**
+     * Measured while recording, or from the finished file when that left none (0 = unknown /
+     * still recording).
+     */
     val kbps: Int = 0,
     val station: String = "",
     val favicon: String = "",
@@ -248,6 +251,44 @@ class RecordingRepository @Inject constructor(@ApplicationContext private val co
     }
 
     suspend fun indexFile(name: String, meta: RecMeta) = editMap<RecMeta>(Keys.FILES) { it + (name to meta) }
+
+    /** Recordings whose file gave no length in this process: asked once per start, not per list. */
+    private val noLength = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val measuring = Mutex()
+
+    /**
+     * Gives a bitrate, and with it a length, to the finished recordings in [files] that have none:
+     * the index was reset, the process was killed while it recorded, or the file is from a build
+     * that kept its bitrates elsewhere. The value comes from the file ([RecordingLength]). Returns
+     * at once while an earlier call still reads files.
+     */
+    suspend fun measureLengths(files: List<RecordingFile>) {
+        // [files] can be older than the newest recording: ask again which files are being written.
+        val active = activeFileNames()
+        val unknown = files.filter {
+            !it.inProgress && it.name !in active && it.kbps == 0 && it.size > 0 && it.name !in noLength
+        }
+        if (unknown.isEmpty() || !measuring.tryLock()) return
+        try {
+            val measured = withContext(Dispatchers.IO) {
+                unknown.mapNotNull { f ->
+                    val kbps = RecordingLength.kbps(context, f)
+                    if (kbps == null) noLength += f.name
+                    kbps?.let { f.name to it }
+                }.toMap()
+            }
+            if (measured.isEmpty()) return
+            val saved = write { p ->
+                val index = p.decode(Keys.FILES, emptyMap<String, RecMeta>())
+                val ownFolder = p[Keys.FOLDER].isNullOrEmpty()
+                p[Keys.FILES] = json.encodeToString(RecordingLength.merged(index, measured, ownFolder))
+            }
+            // Not saved: the next list would read the same files again, every few seconds.
+            if (!saved) noLength += measured.keys
+        } finally {
+            measuring.unlock()
+        }
+    }
 
     /** Forgets files (index + resume points), e.g. after deletion. */
     suspend fun unindexFiles(names: Collection<String>) {
