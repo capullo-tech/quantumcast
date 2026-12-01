@@ -8,27 +8,30 @@ import kotlin.math.roundToInt
 
 /**
  * The bitrate of a finished recording, taken from the file: for a recording that got none while
- * it was written (see [RecordingRepository.measureLengths]). The platform reads the length, so
- * this works for a file of the app's own folder and for a document of a picked one.
+ * it was written (see [RecordingRepository.measureLengths]). The platform reads the length, and
+ * [OggLength] that of an Ogg file, so this works for a file of the app's own folder and for a
+ * document of a picked one.
  */
 internal object RecordingLength {
     private const val TAG = "RecordingLength"
 
     /**
      * The average kbit/s over the whole file, the number that gives the file's length back from
-     * its size ([RecordingFile.durationSeconds]). Null when the platform cannot tell the length.
+     * its size ([RecordingFile.durationSeconds]). Null when the length cannot be told.
      */
     fun kbps(context: Context, file: RecordingFile): Int? {
-        // Ogg: the platform takes the position of the last page as the length (AOSP OggExtractor,
-        // android-11.0.0_r1: `getTimeUsOfGranule(lastGranulePosition)`). In a recording of a live
-        // stream that position counts from the start of the station's stream, not of the file, so
-        // the length would be hours for a file of minutes. No length is better than that one.
-        if (file.name.endsWith(".ogg", ignoreCase = true)) return null
         // A native FLAC recording has no sample count, and so no length, until this fills it in.
         if (file.name.endsWith(".flac", ignoreCase = true)) {
             FlacFrames.fixTotalSamples(context, file.uri)
         }
-        val ms = durationMs(context, file.uri) ?: return null
+        // Ogg: not the platform's length, which is the position of the last page (AOSP
+        // OggExtractor, android-11.0.0_r1: `getTimeUsOfGranule(lastGranulePosition)`). In a
+        // recording of a live stream that position counts from the start of the station's stream,
+        // not of the file, so the length would be hours for a file of minutes. The app's own walk
+        // counts from the file's first audio page.
+        val ogg = file.name.endsWith(".ogg", ignoreCase = true)
+        val ms = (if (ogg) OggLength.ms(context, file.uri) else durationMs(context, file.uri))
+            ?: return null
         val kbps = kbps(file.size, ms)
         Log.i(TAG, "${file.name}: $ms ms in ${file.size} B, ${kbps ?: 0} kbit/s")
         return kbps
