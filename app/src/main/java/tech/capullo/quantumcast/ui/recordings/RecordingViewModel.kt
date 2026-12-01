@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -72,6 +73,8 @@ class RecordingViewModel @Inject constructor(
             val names = a.values.map { it.fileName }.toSet()
             withContext(Dispatchers.IO) { recordings.store().list(p.index, names) }
         }
+        // A recording without a bitrate gets one from its file; the index change lists it again.
+        .onEach { list -> viewModelScope.launch { recordings.measureLengths(list) } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     fun isRecording(uuid: String): Boolean = active.value.any { it.station.uuid == uuid }

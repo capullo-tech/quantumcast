@@ -72,7 +72,7 @@ data class RecordingFile(
     /** Recording start; falls back to the file's own timestamp. */
     val startedAt: Long get() = meta.startedAt.takeIf { it > 0 } ?: lastModified
 
-    /** Duration estimate from size and the bitrate measured while recording; null if unknown. */
+    /** Duration estimate from size and the bitrate in the index ([RecMeta.kbps]); null if unknown. */
     val durationSeconds: Long? get() = if (kbps > 0) size * 8 / (kbps * 1000L) else null
 }
 
