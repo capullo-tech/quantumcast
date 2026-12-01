@@ -436,6 +436,7 @@ class RadioViewModel @Inject constructor(
         // forever instead of advancing the rotation.
         if (resetErrors) consecutiveErrors = 0
         retryJob?.cancel()
+        hold = Hold.NONE
         playbackService?.stopErrorAudio()
         if (openDetail) _showDetailScreen.value = true
         _playerState.update { it.copy(station = station, icyTitle = "", currentTrack = null) }
@@ -475,7 +476,8 @@ class RadioViewModel @Inject constructor(
 
     /**
      * Pauses what plays, from the app or from outside it (headset, lock screen, a web player): the
-     * rotation timer pauses with it, so a paused rotation does not move to the next station.
+     * rotation timer pauses with it, so a paused rotation does not move to the next station. A
+     * station that failed and waits for its retry is not started again behind the pause.
      */
     fun pause() {
         val svc = playbackService ?: return
@@ -486,6 +488,9 @@ class RadioViewModel @Inject constructor(
             return
         }
         svc.pause()
+        hold = if (retryJob?.isActive == true || hold == Hold.FAILED) Hold.FAILED else Hold.PAUSED
+        retryJob?.cancel()
+        svc.stopErrorAudio()
         shazamJob?.cancel()
         shazamJob = null
         _isShazamRunning.value = false
@@ -497,7 +502,10 @@ class RadioViewModel @Inject constructor(
         }
     }
 
-    /** Plays again after [pause], from wherever it was asked; the rotation timer runs again too. */
+    /**
+     * Plays again after [pause], from wherever it was asked; the rotation timer runs again too. A
+     * station that failed during the pause is started again: its engine has nothing to resume.
+     */
     fun resume() {
         val svc = playbackService ?: return
         if (_snapclientHost.value.isNotEmpty()) {
@@ -506,6 +514,8 @@ class RadioViewModel @Inject constructor(
             _playerState.update { it.copy(isPlaying = true) }
             return
         }
+        val failed = hold == Hold.FAILED
+        hold = Hold.NONE
         if (_playingRecording.value != null) {
             // Smart rewind on resume, sized by how long this pause lasted.
             val back = if (pausedAtMs > 0) recordingPrefs.value?.let { smartRewindMs(System.currentTimeMillis() - pausedAtMs, it) } ?: 0 else 0
@@ -514,8 +524,13 @@ class RadioViewModel @Inject constructor(
             svc.play()
             return
         }
-        svc.play()
-        _playerState.value.station?.streamUrl?.let { startShazamLoop(it) }
+        val station = _playerState.value.station
+        if (failed && station != null) {
+            playInternal(station, openDetail = false)
+        } else {
+            svc.play()
+            station?.streamUrl?.let { startShazamLoop(it) }
+        }
         if (_rotationState.value.isActive) _rotationState.update { it.copy(audioPaused = false) }
     }
 
@@ -574,6 +589,7 @@ class RadioViewModel @Inject constructor(
         leaveRecording()
         cancelRotation()
         retryJob?.cancel()
+        hold = Hold.NONE
         shazamJob?.cancel()
         shazamJob = null
         _isShazamRunning.value = false
@@ -889,6 +905,14 @@ class RadioViewModel @Inject constructor(
     private var consecutiveErrors = 0
     private var retryJob: Job? = null
 
+    /**
+     * What a pause holds back. [PAUSED]: a station that fails starts no retry. [FAILED]: the
+     * station failed during the pause, or the pause cancelled its retry, so the engine has
+     * nothing to resume and [resume] starts the station again.
+     */
+    private enum class Hold { NONE, PAUSED, FAILED }
+    private var hold = Hold.NONE
+
     private fun handleStationError() {
         Log.w(TAG, "Station error - rotation=${_rotationState.value.isActive} consecutive=$consecutiveErrors")
         retryJob?.cancel()
@@ -899,6 +923,12 @@ class RadioViewModel @Inject constructor(
             Log.w(TAG, "Recording failed to play: ${rec.name}")
             android.widget.Toast.makeText(context, "Can't play ${rec.name}", android.widget.Toast.LENGTH_SHORT).show()
             onRecordingEnded(failed = true)
+            return
+        }
+
+        if (hold != Hold.NONE) {
+            Log.w(TAG, "Station failed while paused - no retry, Play starts it again")
+            hold = Hold.FAILED
             return
         }
 
