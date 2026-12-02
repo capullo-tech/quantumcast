@@ -1286,6 +1286,14 @@ class PlaybackService : Service() {
         updateMediaSession()
     }
 
+    /**
+     * Stops the player of a station that failed and keeps the Snapcast stack and the station's
+     * name; [playStation] starts it again. A station that fails by the buffering timeout still
+     * has a player that loads, and that player went on asking the address behind a pause: a
+     * connection every 11 to 15 s, each open for 10.1 s (OnePlus 3, 2026-12-01).
+     */
+    fun stopStationEngine() = stopEngine()
+
     fun toggleStreamLock() {
         val locked = !_state.value.isStreamLocked
         _state.update { it.copy(isStreamLocked = locked) }
