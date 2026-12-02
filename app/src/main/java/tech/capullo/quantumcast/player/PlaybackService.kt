@@ -31,8 +31,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.TransferListener
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -993,6 +993,10 @@ class PlaybackService : Service() {
         override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
     }
 
+    // The engine's HTTP calls that are open; stopEngine() ends them (see OpenCalls).
+    private val openCalls = OpenCalls()
+    private val playerHttp by lazy { playerHttpClient(openCalls) }
+
     private val serviceJob = SupervisorJob()
     private val scope = CoroutineScope(Dispatchers.IO + serviceJob)
 
@@ -1653,11 +1657,7 @@ class PlaybackService : Service() {
             it.open()
         }
 
-        val http = DefaultHttpDataSource.Factory()
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(10_000)
-            .setReadTimeoutMs(10_000)
-            .setUserAgent("QuantumCast")
+        val http = OkHttpDataSource.Factory(playerHttp).setUserAgent("QuantumCast")
         // Constant-bitrate seeking is for recordings only: they are raw MP3/ADTS with no seek index,
         // and a SAF document may report no length, hence ALWAYS. A live station gets neither flag.
         // It cannot seek either way, and with ALWAYS Media3 1.9.0's AdtsExtractor peeks 1000 ADTS
@@ -2103,6 +2103,9 @@ class PlaybackService : Service() {
             p.release()
         }
         exoPlayer = null
+        // stop() and release() leave a read that waits for a byte to its timeout. After them, so
+        // that the player is gone before its loader sees the read fail.
+        openCalls.cancelAll()
         fifoSink?.close()
         fifoSink = null
     }
