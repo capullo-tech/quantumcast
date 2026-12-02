@@ -158,6 +158,12 @@ dependencies {
     // repo since QC's APK still redistributes libffmpegJNI.so.
     implementation(libs.media3.exoplayer)
     implementation(libs.media3.exoplayer.hls)
+    // The player's HTTP goes through OkHttp for one reason: an OkHttp call can be cancelled from
+    // another thread, so a stop ends an open connection at once (player/OpenCalls.kt). The platform
+    // stack behind DefaultHttpDataSource cannot. Same version as the rest of Media3; the shared
+    // catalog has no entry for this module. OkHttp itself comes with it (4.12.0, the version the
+    // radio-browser source already brings into the APK).
+    implementation("androidx.media3:media3-datasource-okhttp:${libs.versions.media3.get()}")
 
     // capullo-source-radiobrowser - the radio source: Radio Browser API, favorites Room DB,
     // Station/Country/TrackLookup models, PlaylistResolver, Shazam identification. The library recompose replaced QC's
