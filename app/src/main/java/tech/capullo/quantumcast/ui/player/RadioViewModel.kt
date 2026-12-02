@@ -477,7 +477,8 @@ class RadioViewModel @Inject constructor(
     /**
      * Pauses what plays, from the app or from outside it (headset, lock screen, a web player): the
      * rotation timer pauses with it, so a paused rotation does not move to the next station. A
-     * station that failed and waits for its retry is not started again behind the pause.
+     * station that failed and waits for its retry is not started again behind the pause, and its
+     * player is stopped.
      */
     fun pause() {
         val svc = playbackService ?: return
@@ -491,6 +492,7 @@ class RadioViewModel @Inject constructor(
         hold = if (retryJob?.isActive == true || hold == Hold.FAILED) Hold.FAILED else Hold.PAUSED
         retryJob?.cancel()
         svc.stopErrorAudio()
+        if (hold == Hold.FAILED) svc.stopStationEngine()
         shazamJob?.cancel()
         shazamJob = null
         _isShazamRunning.value = false
@@ -907,8 +909,9 @@ class RadioViewModel @Inject constructor(
 
     /**
      * What a pause holds back. [PAUSED]: a station that fails starts no retry. [FAILED]: the
-     * station failed during the pause, or the pause cancelled its retry, so the engine has
-     * nothing to resume and [resume] starts the station again.
+     * station failed during the pause, or the pause cancelled its retry. Its player is stopped
+     * then (a station that failed by the buffering timeout still has one that loads), so there
+     * is nothing to resume and [resume] starts the station again.
      */
     private enum class Hold { NONE, PAUSED, FAILED }
     private var hold = Hold.NONE
@@ -929,6 +932,7 @@ class RadioViewModel @Inject constructor(
         if (hold != Hold.NONE) {
             Log.w(TAG, "Station failed while paused - no retry, Play starts it again")
             hold = Hold.FAILED
+            playbackService?.stopStationEngine()
             return
         }
 
@@ -1398,7 +1402,13 @@ class RadioViewModel @Inject constructor(
         shazamJob = viewModelScope.launch(Dispatchers.IO) {
             delay(4_000)
             while (isActive) {
-                val result = runCatching { ShazamRecognizer.recognize(streamUrl, context) }.getOrNull()
+                // A defect in the detection must not look like "no song": log what it throws. A
+                // cancelled round throws too, and that is no failure.
+                val result = runCatching { ShazamRecognizer.recognize(streamUrl, context) }
+                    .onFailure {
+                        if (it !is CancellationException) Log.w(TAG, "song detection failed", it)
+                    }
+                    .getOrNull()
                 // recognize() isn't cancellable mid-capture: its result can land after this loop
                 // was cancelled for another station. It describes that station's audio, so it
                 // must not become this one's track or go into this one's playlist.
