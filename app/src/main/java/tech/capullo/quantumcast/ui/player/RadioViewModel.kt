@@ -406,7 +406,7 @@ class RadioViewModel @Inject constructor(
                     _streamCanGoNext.value = svcState.streamCanGoNext
                     _streamCanGoPrevious.value = svcState.streamCanGoPrevious
                     _isStreamLocked.value = if (svcState.broadcastMode == tech.capullo.quantumcast.data.settings.BroadcastMode.SNAPCLIENT) {
-                        svcState.stationName.isNotEmpty() && !svcState.streamCanPlay && !svcState.streamCanPause
+                        svcState.remoteStreamLocked
                     } else {
                         svcState.isStreamLocked
                     }

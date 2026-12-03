@@ -139,6 +139,8 @@ class PlaybackService : Service() {
         val artworkUrl: String = "", // Shazam artwork; falls back to favicon
         val streamCanPlay: Boolean = false,
         val streamCanPause: Boolean = false,
+        /** The stream takes control commands at all. False until its properties have arrived. */
+        val streamCanControl: Boolean = false,
         val streamCanGoNext: Boolean = false,
         val streamCanGoPrevious: Boolean = false,
         val snapserverHostname: String = "",
@@ -179,6 +181,13 @@ class PlaybackService : Service() {
         val showsPlaying: Boolean get() = isPlaying && !silence.silentHere
 
         /**
+         * What a phone that listens to this stream sees of the broadcaster's lock: the stream
+         * takes commands, and allows neither Play nor Pause (`SnapcontrolPlugin` reports a lock
+         * that way). Before the properties arrive nothing is known, and that is not a lock.
+         */
+        val remoteStreamLocked: Boolean get() = streamCanControl && !streamCanPlay && !streamCanPause
+
+        /**
          * This state with nothing left of the stream the control client was reading. Stream
          * properties are merged field by field and a blank field keeps the previous value, so a
          * station that sends no country, codec or URL (CapulloTube, Telecloud) would otherwise
@@ -191,6 +200,7 @@ class PlaybackService : Service() {
             snapcastStreamArtUrl = "",
             streamCanPlay = false,
             streamCanPause = false,
+            streamCanControl = false,
             streamCanGoNext = false,
             streamCanGoPrevious = false,
             snapcastStationName = "",
@@ -1489,6 +1499,7 @@ class PlaybackService : Service() {
             (meta?.let { st.describedBy(it, art) } ?: st).copy(
                 streamCanPlay = props.canPlay,
                 streamCanPause = props.canPause,
+                streamCanControl = props.canControl,
                 streamCanGoNext = props.canGoNext,
                 streamCanGoPrevious = props.canGoPrevious,
                 isPlaying = if (st.broadcastMode == BroadcastMode.SNAPCLIENT) {
