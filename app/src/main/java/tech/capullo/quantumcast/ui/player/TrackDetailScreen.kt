@@ -415,7 +415,18 @@ fun TrackDetailScreen(
                 if (recording != null) {
                     RecordingSeekBar(recording, Modifier.padding(bottom = 8.dp))
                 }
-                NowPlayingControls(playerState.isPlaying, playerState.isBuffering, playerState.bufferingPercent, rotationState, onTogglePlayPause, onSkip, onSkipPrev, onToggleTimerPause, isSnapclientMode, streamCanGoNext, streamCanGoPrevious, isStreamLocked, snapcastGroups = snapcastGroups, ownClientId = ownClientId, onOpenSnapcast = { showSnapcastSheet = true }, onOpenQueue = { showQueueSheet = true }, onToggleOrder = onToggleRotationOrder, onCycleRepeat = onCycleRepeat, isRecording = isRecording, onToggleRecord = onToggleRecord, recording = recording, onToggleSpeed = onToggleSpeed)
+                // Silent on this device after a disconnect: the button shows Play and is never
+                // locked, because the press only brings the sound back on this phone.
+                val silentHere = playerState.silence.silentHere
+                if (silentHere) {
+                    Text(
+                        tech.capullo.audio.ui.DeviceSilenceText.silentLine(playerState.silence.cause),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                }
+                NowPlayingControls(playerState.showsPlaying, playerState.isBuffering && !silentHere, playerState.bufferingPercent, rotationState, onTogglePlayPause, onSkip, onSkipPrev, onToggleTimerPause, isSnapclientMode, streamCanGoNext, streamCanGoPrevious, isStreamLocked && !silentHere, snapcastGroups = snapcastGroups, ownClientId = ownClientId, onOpenSnapcast = { showSnapcastSheet = true }, onOpenQueue = { showQueueSheet = true }, onToggleOrder = onToggleRotationOrder, onCycleRepeat = onCycleRepeat, isRecording = isRecording, onToggleRecord = onToggleRecord, recording = recording, onToggleSpeed = onToggleSpeed)
             }
             Spacer(Modifier.height(24.dp))
             // This screen draws edge-to-edge OUTSIDE the app Scaffold, so it gets no automatic

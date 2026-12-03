@@ -220,6 +220,11 @@ class MainActivity : ComponentActivity() {
                 if (host != null && base > 0) vm.connectToSnapserver(host, base, base + 2)
             }
             "disconnect" -> vm.disconnectSnapclient()
+            // Lock or unlock the stream of this broadcast. am start ... --es dbg lock
+            "lock" -> vm.toggleStreamLock()
+            // Start (or stop) the sleep timer with a length in seconds; the Settings allow no
+            // less than 5 minutes. am start ... --es dbg sleep --ei seconds 20
+            "sleep" -> vm.toggleSleepTimer(intent.getIntExtra("seconds", 20))
             // Dump the playlists the detection history built, without the UI:
             // am start ... --es dbg playlists ; adb logcat -s QcPlaylists
             "playlists" -> lifecycleScope.launch {
@@ -228,6 +233,20 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    // "The app is opened" for a phone that is silent after its earphones disconnected. An
+    // activity that is only built again for a new configuration (dark mode, font size) was not
+    // opened by anybody.
+    override fun onStart() {
+        super.onStart()
+        if (!vm.restartingForConfiguration) vm.onAppOpened()
+        vm.restartingForConfiguration = false
+    }
+
+    override fun onStop() {
+        vm.restartingForConfiguration = isChangingConfigurations
+        super.onStop()
     }
 
     override fun onDestroy() {
@@ -588,6 +607,9 @@ private fun RadioApp(
                         onSetAutoEntangleOnLaunch = { vm.updateSetting { setAutoEntangleOnLaunch(it) } },
                         onSetWebDebugPanel = { vm.updateSetting { setWebDebugPanel(it) } },
                         onSetWebAutoplay = { vm.updateSetting { setWebAutoplay(it) } },
+                        onSetResumeOnReconnect = { vm.updateSetting { setResumeOnReconnect(it) } },
+                        onSetReconnectWindowMin = { vm.updateSetting { setReconnectWindowMin(it) } },
+                        onSetResumeOnAppOpen = { vm.updateSetting { setResumeOnAppOpen(it) } },
                         onSetMaxHistorySongs = { vm.updateSetting { setMaxHistorySongs(it) } },
                         onExportFavorites = { uri, m3u -> vm.exportFavorites(uri, m3u) },
                         onShareFavorites = { m3u -> vm.shareFavorites(m3u) },
@@ -611,7 +633,7 @@ private fun RadioApp(
                             currentStation = recStation,
                             initialTab = route.tab,
                             playingName = playingRecording?.name,
-                            onPlayRecording = vm::playRecording,
+                            onPlayRecording = { file, queue -> vm.playRecording(file, queue) },
                             modifier = Modifier.weight(1f),
                         )
                     }
