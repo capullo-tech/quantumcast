@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.runBlocking
+import tech.capullo.audio.player.DeviceSilence
 
 private const val SETTINGS_STORE = "settings"
 
@@ -47,6 +48,11 @@ data class AppSettings(
     val autoEntangleOnLaunch: Boolean = false,
     val webDebugPanel: Boolean = false,
     val webAutoplay: Boolean = false,
+    // What brings the sound back after earphones or a Bluetooth speaker disconnected (see
+    // DeviceSilence in capullo-audio, which also holds the default and the choices of the time).
+    val resumeOnReconnect: Boolean = true,
+    val resumeOnAppOpen: Boolean = true,
+    val reconnectWindowMin: Int = DeviceSilence.DEFAULT_RECONNECT_WINDOW_MIN,
     // Stereo balance applied to the broadcast mix: -1 = full left, 0 = center, +1 = full right.
     val balance: Float = 0f,
     // Live rolling loudness normalization (LiveLoudnessAgcProcessor) for the broadcast mix -
@@ -111,6 +117,9 @@ class SettingsRepository(
         val AUTO_ENTANGLE_ON_LAUNCH = booleanPreferencesKey("auto_entangle_on_launch")
         val WEB_DEBUG_PANEL = booleanPreferencesKey("web_debug_panel")
         val WEB_AUTOPLAY = booleanPreferencesKey("web_autoplay")
+        val RESUME_ON_RECONNECT = booleanPreferencesKey("resume_on_reconnect")
+        val RESUME_ON_APP_OPEN = booleanPreferencesKey("resume_on_app_open")
+        val RECONNECT_WINDOW_MIN = intPreferencesKey("reconnect_window_min")
         val BALANCE = floatPreferencesKey("balance")
         val NORMALIZATION_ENABLED = booleanPreferencesKey("normalization_enabled")
         val SNAPCLIENT_CHANNEL = stringPreferencesKey("snapclient_channel")
@@ -142,6 +151,9 @@ class SettingsRepository(
                 autoEntangleOnLaunch = prefs[Keys.AUTO_ENTANGLE_ON_LAUNCH] ?: false,
                 webDebugPanel = prefs[Keys.WEB_DEBUG_PANEL] ?: false,
                 webAutoplay = prefs[Keys.WEB_AUTOPLAY] ?: false,
+                resumeOnReconnect = prefs[Keys.RESUME_ON_RECONNECT] ?: true,
+                resumeOnAppOpen = prefs[Keys.RESUME_ON_APP_OPEN] ?: true,
+                reconnectWindowMin = prefs[Keys.RECONNECT_WINDOW_MIN] ?: AppSettings().reconnectWindowMin,
                 balance = prefs[Keys.BALANCE] ?: 0f,
                 normalizationEnabled = prefs[Keys.NORMALIZATION_ENABLED] ?: true,
                 snapclientChannel = prefs[Keys.SNAPCLIENT_CHANNEL] ?: "stereo",
@@ -177,6 +189,13 @@ class SettingsRepository(
     suspend fun setAutoEntangleOnLaunch(v: Boolean) = update { it[Keys.AUTO_ENTANGLE_ON_LAUNCH] = v }
     suspend fun setWebDebugPanel(v: Boolean) = update { it[Keys.WEB_DEBUG_PANEL] = v }
     suspend fun setWebAutoplay(v: Boolean) = update { it[Keys.WEB_AUTOPLAY] = v }
+    suspend fun setResumeOnReconnect(v: Boolean) = update { it[Keys.RESUME_ON_RECONNECT] = v }
+    suspend fun setResumeOnAppOpen(v: Boolean) = update { it[Keys.RESUME_ON_APP_OPEN] = v }
+
+    /** One of [DeviceSilence.RECONNECT_WINDOW_CHOICES_MIN]; anything else is not stored. */
+    suspend fun setReconnectWindowMin(v: Int) {
+        if (v in DeviceSilence.RECONNECT_WINDOW_CHOICES_MIN) update { it[Keys.RECONNECT_WINDOW_MIN] = v }
+    }
     suspend fun setBalance(v: Float) = update { it[Keys.BALANCE] = v.coerceIn(-1f, 1f) }
     suspend fun setNormalizationEnabled(v: Boolean) = update { it[Keys.NORMALIZATION_ENABLED] = v }
     suspend fun setSnapclientChannel(v: String) = update { it[Keys.SNAPCLIENT_CHANNEL] = v }

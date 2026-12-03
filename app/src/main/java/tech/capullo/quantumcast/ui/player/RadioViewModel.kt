@@ -40,7 +40,15 @@ data class PlayerState(
     val bufferingPercent: Float = 0f,
     val icyTitle: String = "",
     val currentTrack: tech.capullo.source.radiobrowser.data.model.TrackLookup? = null,
-)
+    /** What the earphones rule holds on this phone (DeviceSilence). */
+    val silence: tech.capullo.audio.player.DeviceSilence.Status = tech.capullo.audio.player.DeviceSilence.Status.NONE,
+) {
+    /**
+     * What the play button shows. While this phone is silent after a disconnect it is Play,
+     * although the broadcast plays for the others: the press brings the sound back here.
+     */
+    val showsPlaying: Boolean get() = isPlaying && !silence.silentHere
+}
 
 sealed class UiState<out T> {
     object Idle : UiState<Nothing>()
@@ -273,6 +281,22 @@ class RadioViewModel @Inject constructor(
     fun undoBalancedVolumes() = playbackService?.undoBalancedVolumes()
 
     fun canUndoBalancedVolumes(): Boolean = playbackService?.canUndoBalancedVolumes() == true
+
+    /** The activity is being built again for a new configuration; nobody opened the app then. */
+    var restartingForConfiguration = false
+
+    // The app came to the front before the service was bound: told in onServiceConnected.
+    private var appOpenedBeforeBind = false
+
+    /**
+     * The app came to the front. A phone that is silent after its earphones disconnected plays
+     * again, when the setting says so.
+     */
+    fun onAppOpened() {
+        val svc = playbackService
+        if (svc == null) appOpenedBeforeBind = true else svc.appOpened()
+    }
+
     private var sleepTimerJob: Job? = null
     private var rotationJob: Job? = null
     private var shazamJob: Job? = null
@@ -296,12 +320,16 @@ class RadioViewModel @Inject constructor(
             playbackService = svc
             svc.onSkipNextRequested = { viewModelScope.launch { skipStation() } }
             svc.onSkipPrevRequested = { viewModelScope.launch { skipPrevStation() } }
-            svc.onPlayRequested = { viewModelScope.launch { resume() } }
-            svc.onPauseRequested = { viewModelScope.launch { pause() } }
+            svc.onPlayRequested = { fromThisPhone -> viewModelScope.launch { resume(fromThisPhone) } }
+            svc.onPauseRequested = { byRequest -> viewModelScope.launch { pause(byRequest) } }
             svc.onFocusPausedChanged = { focusPaused = it }
             svc.onStationError = { viewModelScope.launch { handleStationError() } }
             svc.onMediaEnded = { viewModelScope.launch { onRecordingEnded() } }
             svc.onStationPlaying = { retries.onPlaying() }
+            if (appOpenedBeforeBind) {
+                appOpenedBeforeBind = false
+                svc.appOpened()
+            }
             calibrationJob?.cancel()
             calibrationJob = viewModelScope.launch {
                 svc.calibrationState.collect { calibrationState = it }
@@ -361,6 +389,7 @@ class RadioViewModel @Inject constructor(
 
                         ps.copy(
                             isPlaying = svcState.isPlaying,
+                            silence = svcState.silence,
                             isBuffering = svcState.isBuffering,
                             bufferingPercent = svcState.bufferingPercent,
                             icyTitle = svcState.icyTitle,
@@ -422,7 +451,11 @@ class RadioViewModel @Inject constructor(
 
     // --- Playback ---
 
-    fun play(station: Station) = playInternal(station, openDetail = true)
+    /** A station that the user picked. Like Play, it brings the sound back on a silent phone. */
+    fun play(station: Station) {
+        playbackService?.playPressedHere()
+        playInternal(station, openDetail = true)
+    }
 
     private fun playInternal(station: Station, openDetail: Boolean, resetErrors: Boolean = true) {
         Log.d(TAG, "play: ${station.name}")
@@ -464,16 +497,21 @@ class RadioViewModel @Inject constructor(
         )
     }
 
-    fun togglePlayPause() = if (_playerState.value.isPlaying) pause() else resume()
+    fun togglePlayPause() = if (_playerState.value.showsPlaying) pause() else resume()
 
     /**
      * Pauses what plays, from the app or from outside it (headset, lock screen, a web player): the
      * rotation timer pauses with it, so a paused rotation does not move to the next station. A
      * station that failed and waits for its retry is not started again behind the pause, and its
      * player is stopped.
+     *
+     * [byRequest] is false only for the pause of the earphones rule (nobody else listened when
+     * the earphones disconnected): that one may be undone by a reconnect, a pause that somebody
+     * asked for may not.
      */
-    fun pause() {
+    fun pause(byRequest: Boolean = true) {
         val svc = playbackService ?: return
+        if (byRequest) svc.pausedByRequest()
         if (_snapclientHost.value.isNotEmpty()) {
             Log.d(TAG, "pause [SNAPCLIENT]")
             sendPlayerControl("pause")
@@ -496,9 +534,14 @@ class RadioViewModel @Inject constructor(
     /**
      * Plays again after [pause], from wherever it was asked; the rotation timer runs again too. A
      * station that failed during the pause is started again: its engine has nothing to resume.
+     *
+     * [fromThisPhone] is true for the app's button, the notification, the lock screen and an
+     * earbud button. On a phone that is silent after a disconnect such a press only brings the
+     * sound back here, because the broadcast plays already.
      */
-    fun resume() {
+    fun resume(fromThisPhone: Boolean = true) {
         val svc = playbackService ?: return
+        if (fromThisPhone && svc.playPressedHere()) return
         if (_snapclientHost.value.isNotEmpty()) {
             Log.d(TAG, "resume [SNAPCLIENT]")
             sendPlayerControl("play")
@@ -573,8 +616,14 @@ class RadioViewModel @Inject constructor(
     private var lastResumeSaveMs = 0L
     private var flacFixJob: Job? = null
 
-    fun playRecording(file: tech.capullo.quantumcast.recording.RecordingFile, queue: List<tech.capullo.quantumcast.recording.RecordingFile>) {
+    /** [byUser] is false when the queue moves on by itself: that does not end a silence. */
+    fun playRecording(
+        file: tech.capullo.quantumcast.recording.RecordingFile,
+        queue: List<tech.capullo.quantumcast.recording.RecordingFile>,
+        byUser: Boolean = true,
+    ) {
         val svc = playbackService ?: return
+        if (byUser) svc.playPressedHere()
         val p = recordingPrefs.value ?: return
         leaveRecording()
         cancelRotation()
@@ -668,7 +717,7 @@ class RadioViewModel @Inject constructor(
         val queue = recordingQueue
         _playingRecording.value = null // finished; don't save its end as a resume point
         if (next != null) {
-            playRecording(next, queue)
+            playRecording(next, queue, byUser = false)
         } else {
             recordingQueue = emptyList()
             playbackService?.stop()
@@ -1421,14 +1470,15 @@ class RadioViewModel @Inject constructor(
 
     // --- Sleep timer ---
 
-    fun toggleSleepTimer() {
+    /** [seconds] replaces the length from the settings; only the debug hook passes it. */
+    fun toggleSleepTimer(seconds: Int? = null) {
         if (_sleepTimerActive.value) {
             sleepTimerJob?.cancel()
             sleepTimerJob = null
             _sleepTimerActive.value = false
             _sleepTimerSecondsRemaining.value = 0
         } else {
-            val totalSec = settings.value.sleepTimerMinutes * 60
+            val totalSec = seconds ?: (settings.value.sleepTimerMinutes * 60)
             _sleepTimerActive.value = true
             _sleepTimerSecondsRemaining.value = totalSec
             sleepTimerJob = viewModelScope.launch {
@@ -1438,11 +1488,11 @@ class RadioViewModel @Inject constructor(
                     _sleepTimerSecondsRemaining.value = remaining
                     if (remaining <= 0) {
                         _sleepTimerActive.value = false
-                        // As the Pause button: the song detection stops, a failing station is
-                        // held, the rotation waits. Not on a phone that listens to another one's
-                        // broadcast: pause() there pauses it for every listener, and a timer
-                        // of one listener doing that has not been decided.
-                        if (_snapclientHost.value.isEmpty()) pause() else playbackService?.pause()
+                        // A broadcaster's timer is the Pause button: the song detection stops,
+                        // a failing station is held, the rotation waits. On a phone that listens
+                        // to another phone's broadcast the earphones rule decides: it pauses the
+                        // broadcast when nobody else listens, else only this phone goes silent.
+                        if (_snapclientHost.value.isEmpty()) pause() else playbackService?.sleepTimerEnded()
                         return@launch
                     }
                     delay(1000)

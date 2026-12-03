@@ -29,6 +29,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import tech.capullo.audio.ui.DeviceSilenceText
 import tech.capullo.source.radiobrowser.data.model.TrackLookup
 
 private fun countryCodeToFlag(code: String): String {
@@ -151,7 +152,16 @@ fun NowPlayingBar(
                                 modifier = Modifier.basicMarquee(iterations = Int.MAX_VALUE),
                             )
                         }
-                        if (state.isBuffering) {
+                        // Silent on this device after a disconnect: say why the button shows Play
+                        // while the broadcast plays for the others.
+                        val silentHere = state.silence.silentHere
+                        if (silentHere) {
+                            Text(
+                                text = DeviceSilenceText.silentLine(state.silence.cause),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else if (state.isBuffering) {
                             Text(
                                 text = "Connecting...",
                                 style = MaterialTheme.typography.labelSmall,
@@ -160,7 +170,10 @@ fun NowPlayingBar(
                         }
                     }
 
-                    val lockedInClient = isSnapclientMode && isStreamLocked
+                    // Never locked while silent: the press only brings the sound back here.
+                    val silentHere = state.silence.silentHere
+                    val lockedInClient = isSnapclientMode && isStreamLocked && !silentHere
+                    val showsPause = !silentHere && (state.isPlaying || state.isBuffering)
                     if (recording != null) {
                         SkipIntervalButton(
                             forward = false,
@@ -189,7 +202,7 @@ fun NowPlayingBar(
                         recordingThis = isRecording,
                         glyph = when {
                             lockedInClient -> null
-                            state.isPlaying || state.isBuffering -> PlayGlyph.PAUSE
+                            showsPause -> PlayGlyph.PAUSE
                             else -> PlayGlyph.PLAY
                         },
                         glyphColor = MaterialTheme.colorScheme.primary,
@@ -214,8 +227,8 @@ fun NowPlayingBar(
                             )
                         } else {
                             Icon(
-                                imageVector = if (state.isPlaying || state.isBuffering) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                contentDescription = if (state.isPlaying || state.isBuffering) "Pause" else "Play",
+                                imageVector = if (showsPause) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = if (showsPause) "Pause" else "Play",
                                 tint = MaterialTheme.colorScheme.primary,
                             )
                         }

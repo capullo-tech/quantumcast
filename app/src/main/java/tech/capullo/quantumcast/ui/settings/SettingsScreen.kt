@@ -27,6 +27,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import tech.capullo.audio.ui.BalanceControls
+import tech.capullo.audio.ui.DeviceSilenceControls
 import tech.capullo.audio.ui.WebPlayerToggles
 import tech.capullo.quantumcast.data.settings.AppSettings
 import tech.capullo.quantumcast.data.settings.RadioServer
@@ -53,6 +54,9 @@ fun SettingsScreen(
     onSetAutoEntangleOnLaunch: (Boolean) -> Unit = {},
     onSetWebDebugPanel: (Boolean) -> Unit = {},
     onSetWebAutoplay: (Boolean) -> Unit = {},
+    onSetResumeOnReconnect: (Boolean) -> Unit = {},
+    onSetReconnectWindowMin: (Int) -> Unit = {},
+    onSetResumeOnAppOpen: (Boolean) -> Unit = {},
     onSetMaxHistorySongs: (Int) -> Unit = {},
     onExportFavorites: (Uri, Boolean) -> Unit = { _, _ -> },
     onShareFavorites: (Boolean) -> Unit = {},
@@ -240,6 +244,20 @@ fun SettingsScreen(
                     range = 5..120,
                     step = 5,
                     onValueChange = onSetSleepTimerMinutes,
+                )
+            }
+
+            item { HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp)) }
+            item { SectionHeader("Earphones and speakers") }
+
+            item {
+                DeviceSilenceControls(
+                    resumeOnReconnect = settings.resumeOnReconnect,
+                    onResumeOnReconnectChange = onSetResumeOnReconnect,
+                    reconnectWindowMin = settings.reconnectWindowMin,
+                    onReconnectWindowChange = onSetReconnectWindowMin,
+                    resumeOnAppOpen = settings.resumeOnAppOpen,
+                    onResumeOnAppOpenChange = onSetResumeOnAppOpen,
                 )
             }
 
