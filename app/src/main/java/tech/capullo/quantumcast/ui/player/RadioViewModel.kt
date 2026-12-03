@@ -301,10 +301,7 @@ class RadioViewModel @Inject constructor(
             svc.onFocusPausedChanged = { focusPaused = it }
             svc.onStationError = { viewModelScope.launch { handleStationError() } }
             svc.onMediaEnded = { viewModelScope.launch { onRecordingEnded() } }
-            svc.onStationPlaying = {
-                consecutiveErrors = 0
-                retryJob?.cancel()
-            }
+            svc.onStationPlaying = { retries.onPlaying() }
             calibrationJob?.cancel()
             calibrationJob = viewModelScope.launch {
                 svc.calibrationState.collect { calibrationState = it }
@@ -430,13 +427,8 @@ class RadioViewModel @Inject constructor(
     private fun playInternal(station: Station, openDetail: Boolean, resetErrors: Boolean = true) {
         Log.d(TAG, "play: ${station.name}")
         leaveRecording()
-        // Error-retries of the SAME station pass resetErrors=false: otherwise the
-        // counter zeroed here every retry, so the "skip after 2 failures" gate was
-        // never reached and a dead station (e.g. empty body → instant EOS) retried
-        // forever instead of advancing the rotation.
-        if (resetErrors) consecutiveErrors = 0
-        retryJob?.cancel()
-        hold = Hold.NONE
+        // Error-retries of the SAME station pass resetErrors=false, see StationRetries.onStart.
+        retries.onStart(resetFailures = resetErrors)
         playbackService?.stopErrorAudio()
         if (openDetail) _showDetailScreen.value = true
         _playerState.update { it.copy(station = station, icyTitle = "", currentTrack = null) }
@@ -489,10 +481,7 @@ class RadioViewModel @Inject constructor(
             return
         }
         svc.pause()
-        hold = if (retryJob?.isActive == true || hold == Hold.FAILED) Hold.FAILED else Hold.PAUSED
-        retryJob?.cancel()
-        svc.stopErrorAudio()
-        if (hold == Hold.FAILED) svc.stopStationEngine()
+        retries.onPause()
         shazamJob?.cancel()
         shazamJob = null
         _isShazamRunning.value = false
@@ -516,8 +505,7 @@ class RadioViewModel @Inject constructor(
             _playerState.update { it.copy(isPlaying = true) }
             return
         }
-        val failed = hold == Hold.FAILED
-        hold = Hold.NONE
+        val failed = retries.onResume()
         if (_playingRecording.value != null) {
             // Smart rewind on resume, sized by how long this pause lasted.
             val back = if (pausedAtMs > 0) recordingPrefs.value?.let { smartRewindMs(System.currentTimeMillis() - pausedAtMs, it) } ?: 0 else 0
@@ -590,8 +578,7 @@ class RadioViewModel @Inject constructor(
         val p = recordingPrefs.value ?: return
         leaveRecording()
         cancelRotation()
-        retryJob?.cancel()
-        hold = Hold.NONE
+        retries.onStart(resetFailures = false)
         shazamJob?.cancel()
         shazamJob = null
         _isShazamRunning.value = false
@@ -904,22 +891,34 @@ class RadioViewModel @Inject constructor(
         return CountdownResult.Next
     }
 
-    private var consecutiveErrors = 0
-    private var retryJob: Job? = null
+    private val retries = StationRetries(
+        scope = viewModelScope,
+        player = object : StationRetries.Player {
+            // openDetail=false: a background retry of the current station must not force the
+            // now-playing screen open - that ejected the user out of Settings (any screen)
+            // whenever a station kept failing.
+            override fun startAgain() {
+                _playerState.value.station?.let { playInternal(it, openDetail = false, resetErrors = false) }
+            }
 
-    /**
-     * What a pause holds back. [PAUSED]: a station that fails starts no retry. [FAILED]: the
-     * station failed during the pause, or the pause cancelled its retry. Its player is stopped
-     * then (a station that failed by the buffering timeout still has one that loads), so there
-     * is nothing to resume and [resume] starts the station again.
-     */
-    private enum class Hold { NONE, PAUSED, FAILED }
-    private var hold = Hold.NONE
+            override fun errorToneOn(durationMs: Long) {
+                playbackService?.startErrorAudio(durationMs)
+            }
+
+            override fun errorToneOff() {
+                playbackService?.stopErrorAudio()
+            }
+
+            override fun stop() {
+                playbackService?.stopStationEngine()
+            }
+
+            override fun skip() = skipStation()
+        },
+        warn = { Log.w(TAG, it) },
+    )
 
     private fun handleStationError() {
-        Log.w(TAG, "Station error - rotation=${_rotationState.value.isActive} consecutive=$consecutiveErrors")
-        retryJob?.cancel()
-
         // A recording that can't be read (deleted, folder permission gone) is not a flaky stream:
         // no retries, move on to the next one.
         _playingRecording.value?.let { rec ->
@@ -928,49 +927,7 @@ class RadioViewModel @Inject constructor(
             onRecordingEnded(failed = true)
             return
         }
-
-        if (hold != Hold.NONE) {
-            Log.w(TAG, "Station failed while paused - no retry, Play starts it again")
-            hold = Hold.FAILED
-            playbackService?.stopStationEngine()
-            return
-        }
-
-        if (_rotationState.value.isActive) {
-            consecutiveErrors++
-            if (consecutiveErrors >= 2) {
-                consecutiveErrors = 0
-                playbackService?.stopErrorAudio()
-                skipStation()
-                return
-            }
-            retryJob = viewModelScope.launch {
-                playbackService?.startErrorAudio(2_000)
-                delay(2_000)
-                // openDetail=false: a background retry of the current station must
-                // not force the now-playing screen open - that ejected the user
-                // out of Settings (any screen) whenever a station kept failing.
-                // resetErrors=false so consecutiveErrors keeps climbing to the skip gate.
-                _playerState.value.station?.let { playInternal(it, openDetail = false, resetErrors = false) }
-            }
-            return
-        }
-
-        consecutiveErrors++
-        if (consecutiveErrors > 5) {
-            Log.e(TAG, "Too many consecutive errors - giving up")
-            consecutiveErrors = 0
-            playbackService?.stopErrorAudio()
-            return
-        }
-        val delayMs = minOf(2_000L * (1L shl (consecutiveErrors - 1)), 30_000L)
-        Log.w(TAG, "Retrying in ${delayMs}ms (attempt $consecutiveErrors)")
-        retryJob = viewModelScope.launch {
-            playbackService?.startErrorAudio(delayMs)
-            delay(delayMs)
-            // openDetail=false, resetErrors=false - see the rotation branch above
-            _playerState.value.station?.let { playInternal(it, openDetail = false, resetErrors = false) }
-        }
+        retries.onFailure(inRotation = _rotationState.value.isActive)
     }
 
     fun skipStation() {
