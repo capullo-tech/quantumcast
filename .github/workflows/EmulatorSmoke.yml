@@ -314,7 +314,10 @@ jobs:
           done
           adb_to 20 shell pm path tech.capullo.quantumcast | grep -q apk
           # tr -d CR first: old images' adbd emits CRLF, and the OK gate below is line-anchored.
-          adb_to 900 shell am instrument -w -e class tech.capullo.quantumcast.MainSmokeTest \
+          # The playlist DAO and provider tests ride along: they need the device's own SQLite,
+          # and each leg is a different SQLite version (API 23 is the oldest the app meets).
+          adb_to 900 shell am instrument -w \
+            -e class tech.capullo.quantumcast.MainSmokeTest,tech.capullo.quantumcast.data.playlists.PlaylistDaoTest,tech.capullo.quantumcast.data.playlists.PlaylistProviderTest \
             tech.capullo.quantumcast.test/androidx.test.runner.AndroidJUnitRunner \
             2>&1 | tr -d '\r' | tee "$RUNNER_TEMP/instrument.log"
           # A missing OK marker means adb died mid-run or the run never finished; failure

@@ -26,8 +26,16 @@ class PlaylistProvider : ContentProvider() {
         selectionArgs: Array<out String>?,
         sortOrder: String?,
     ): Cursor {
-        val match = MATCHER.match(uri)
-        val (base, args, columns, order) = when (match) {
+        val query = queryFor(uri, projection)
+        val appContext = requireNotNull(context)
+        val cursor = PlaylistDatabase.get(appContext).openHelper.readableDatabase.query(query)
+        cursor.setNotificationUri(appContext.contentResolver, uri)
+        return cursor
+    }
+
+    /** The fixed SQL for [uri] and [projection]; throws for anything outside the contract. */
+    internal fun queryFor(uri: Uri, projection: Array<out String>?): SimpleSQLiteQuery {
+        val (base, args, columns, order) = when (MATCHER.match(uri)) {
             PLAYLISTS -> Query(playlistsSql(byId = false), emptyList(), Playlists.COLUMNS, PLAYLISTS_ORDER)
             PLAYLIST -> Query(playlistsSql(byId = true), listOf(idOf(uri)), Playlists.COLUMNS, PLAYLISTS_ORDER)
             TRACKS -> Query(tracksSql(byStation = false, uri), emptyList(), Tracks.COLUMNS, TRACKS_ORDER)
@@ -42,12 +50,7 @@ class PlaylistProvider : ContentProvider() {
                 column
             }
         }
-        val sql = "SELECT ${selected.joinToString(", ")} FROM ($base) ORDER BY $order"
-        val appContext = requireNotNull(context)
-        val cursor = PlaylistDatabase.get(appContext).openHelper.readableDatabase
-            .query(SimpleSQLiteQuery(sql, args.toTypedArray()))
-        cursor.setNotificationUri(appContext.contentResolver, uri)
-        return cursor
+        return SimpleSQLiteQuery("SELECT ${selected.joinToString(", ")} FROM ($base) ORDER BY $order", args.toTypedArray())
     }
 
     override fun getType(uri: Uri): String = when (MATCHER.match(uri)) {
