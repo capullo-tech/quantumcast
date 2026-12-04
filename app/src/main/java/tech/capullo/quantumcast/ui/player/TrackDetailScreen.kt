@@ -157,7 +157,7 @@ fun TrackDetailScreen(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val ownClientId = remember { tech.capullo.audio.snapcast.SnapclientProcess.localHostId(context) }
+    val ownClientId = remember { tech.capullo.audio.snapcast.Snapclient.localHostId(context) }
     var showHistorySheet by remember { mutableStateOf(false) }
     var showQueueSheet by remember { mutableStateOf(false) }
     var showSnapcastSheet by remember { mutableStateOf(false) }
