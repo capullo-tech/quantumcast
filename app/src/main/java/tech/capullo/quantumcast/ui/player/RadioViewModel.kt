@@ -204,9 +204,9 @@ class RadioViewModel @Inject constructor(
     val snapclientChannel: StateFlow<String> = _snapclientChannel
 
     private val _snapclientState = MutableStateFlow(
-        tech.capullo.audio.snapcast.SnapclientProcess.ConnectionState.STARTING,
+        tech.capullo.audio.snapcast.Snapclient.ConnectionState.STARTING,
     )
-    val snapclientState: StateFlow<tech.capullo.audio.snapcast.SnapclientProcess.ConnectionState> = _snapclientState
+    val snapclientState: StateFlow<tech.capullo.audio.snapcast.Snapclient.ConnectionState> = _snapclientState
 
     private val _snapcastGroups = MutableStateFlow<List<tech.capullo.audio.snapcast.Group>>(emptyList())
     val snapcastGroups: StateFlow<List<tech.capullo.audio.snapcast.Group>> = _snapcastGroups
