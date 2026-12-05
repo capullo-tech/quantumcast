@@ -447,6 +447,7 @@ private fun RadioApp(
                 latestTrack = playerState.currentTrack,
                 rotationState = rotationState,
                 isSnapclientMode = snapclientHost.isNotEmpty(),
+                snapclientHost = snapclientHost,
                 streamCanGoNext = streamCanGoNext,
                 streamCanGoPrevious = streamCanGoPrevious,
                 isStreamLocked = isStreamLocked,

@@ -135,8 +135,17 @@ class PlaybackService : Service() {
          */
         val isBroadcasting: Boolean = false,
         val snapclientChannel: String = "stereo",
-        val snapclientState: Snapclient.ConnectionState =
-            Snapclient.ConnectionState.STARTING,
+        /**
+         * This phone's own Snapcast client. Null while none runs: stopped for another app
+         * ([focusLost]), for the earphones rule, after a long pause, or because nothing plays.
+         */
+        val snapclientState: Snapclient.ConnectionState? = null,
+        /**
+         * The audio focus went to another app and the local client stopped for it, while the
+         * broadcast, or the station this phone joined, goes on for the others. False again once
+         * a client starts, the focus comes back, or the client is stopped for another reason.
+         */
+        val focusLost: Boolean = false,
         val snapcastGroups: List<tech.capullo.audio.snapcast.Group> = emptyList(),
         val snapcastStreamArtUrl: String = "",
         val artworkUrl: String = "", // Shazam artwork; falls back to favicon
@@ -1053,10 +1062,12 @@ class PlaybackService : Service() {
         AudioFocusController(
             this,
             onPause = {
-                stopLocalSnapclient()
+                stopLocalSnapclient(focusLost = true)
                 onFocusPausedChanged?.invoke(true)
             },
             onResume = {
+                // Also when no client starts below (silent here, the broadcast has ended).
+                _state.update { it.copy(focusLost = false) }
                 startLocalSnapclient()
                 onFocusPausedChanged?.invoke(false)
             },
@@ -1447,6 +1458,9 @@ class PlaybackService : Service() {
                 snapclientHost = host,
                 snapclientPort = port,
                 snapclientScheme = scheme,
+                // The client starts a few lines below. Without this the screen would say
+                // "Listening to" for the moment between the join and the client's first state.
+                snapclientState = Snapclient.ConnectionState.STARTING,
                 stationName = "",
                 stationUrl = "",
             )
@@ -2679,7 +2693,14 @@ class PlaybackService : Service() {
     // --- Local snapclient lifecycle (the audible part; the shared AudioFocusController's
     // onPause/onResume callbacks) ---
 
-    private fun stopLocalSnapclient() {
+    // Stops the client and says so in the state. [focusLost]: the audio focus went to another
+    // app. Every other stop (the earphones rule, a long pause, the end of the broadcast) clears it.
+    private fun stopLocalSnapclient(focusLost: Boolean = false) {
+        releaseLocalSnapclient()
+        _state.update { it.copy(snapclientState = null, focusLost = focusLost) }
+    }
+
+    private fun releaseLocalSnapclient() {
         snapclientStateJob?.cancel()
         snapclientStateJob = null
         snapclient?.stop()
@@ -2711,13 +2732,19 @@ class PlaybackService : Service() {
         channel: String? = null,
         scheme: String = "tcp",
     ) {
-        stopLocalSnapclient()
+        releaseLocalSnapclient()
         val sc = Snapclient(this).also { snapclient = it }
+        // One step from the previous client's state to this one's, with no "no client" between.
+        _state.update { it.copy(snapclientState = sc.connectionState.value, focusLost = false) }
         if (_state.value.broadcastMode == BroadcastMode.SNAPCLIENT) {
             calibrationTap?.let { sc.setPcmTap(it) }
         }
         snapclientStateJob = scope.launch {
-            sc.connectionState.collect { s -> _state.update { it.copy(snapclientState = s) } }
+            // Only while [sc] is the client: a value that arrives during a stop must not put a
+            // state back after stopLocalSnapclient has cleared it.
+            sc.connectionState.collect { s ->
+                _state.update { if (snapclient === sc) it.copy(snapclientState = s) else it }
+            }
         }
         if (channel != null) {
             sc.start(host, port, audioChannel = channel, scheme = scheme)

@@ -42,6 +42,10 @@ data class PlayerState(
     val currentTrack: tech.capullo.source.radiobrowser.data.model.TrackLookup? = null,
     /** What the earphones rule holds on this phone (DeviceSilence). */
     val silence: tech.capullo.audio.player.DeviceSilence.Status = tech.capullo.audio.player.DeviceSilence.Status.NONE,
+    /** This phone's own Snapcast client; null while none runs (`PlaybackState.snapclientState`). */
+    val localClient: tech.capullo.audio.snapcast.Snapclient.ConnectionState? = null,
+    /** The local client stopped because another app took the audio focus. */
+    val focusLost: Boolean = false,
 ) {
     /**
      * What the play button shows. While this phone is silent after a disconnect it is Play,
@@ -202,11 +206,6 @@ class RadioViewModel @Inject constructor(
 
     private val _snapclientChannel = MutableStateFlow("stereo")
     val snapclientChannel: StateFlow<String> = _snapclientChannel
-
-    private val _snapclientState = MutableStateFlow(
-        tech.capullo.audio.snapcast.Snapclient.ConnectionState.STARTING,
-    )
-    val snapclientState: StateFlow<tech.capullo.audio.snapcast.Snapclient.ConnectionState> = _snapclientState
 
     private val _snapcastGroups = MutableStateFlow<List<tech.capullo.audio.snapcast.Group>>(emptyList())
     val snapcastGroups: StateFlow<List<tech.capullo.audio.snapcast.Group>> = _snapcastGroups
@@ -390,6 +389,8 @@ class RadioViewModel @Inject constructor(
                         ps.copy(
                             isPlaying = svcState.isPlaying,
                             silence = svcState.silence,
+                            localClient = svcState.snapclientState,
+                            focusLost = svcState.focusLost,
                             isBuffering = svcState.isBuffering,
                             bufferingPercent = svcState.bufferingPercent,
                             icyTitle = svcState.icyTitle,
@@ -401,7 +402,6 @@ class RadioViewModel @Inject constructor(
                     _broadcastHttpPort.value = svcState.broadcastHttpPort
                     _isBroadcasting.value = svcState.isBroadcasting
                     _snapclientChannel.value = svcState.snapclientChannel
-                    _snapclientState.value = svcState.snapclientState
                     _snapcastGroups.value = svcState.snapcastGroups
                     _streamCanGoNext.value = svcState.streamCanGoNext
                     _streamCanGoPrevious.value = svcState.streamCanGoPrevious
