@@ -214,7 +214,7 @@ fun TrackDetailScreen(
                 // Listener mode names the broadcaster it is tuned to; the station it plays sits below.
                 if (isSnapclientMode && snapclientHost.isNotEmpty()) {
                     Text(
-                        text = "Listening to $snapclientHost",
+                        text = LocalClientText.joinTitle(snapclientHost, playerState.localClient),
                         style = MaterialTheme.typography.titleSmall,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -418,9 +418,11 @@ fun TrackDetailScreen(
                 // Silent on this device after a disconnect: the button shows Play and is never
                 // locked, because the press only brings the sound back on this phone.
                 val silentHere = playerState.silence.silentHere
-                if (silentHere) {
+                // Why this phone is silent while the station plays: the earphones rule, another
+                // app that took the speaker, or a broadcaster's own client that lost its link.
+                LocalClientText.silentLine(playerState, snapclientHost)?.let { line ->
                     Text(
-                        tech.capullo.audio.ui.DeviceSilenceText.silentLine(playerState.silence.cause),
+                        line,
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(bottom = 8.dp),

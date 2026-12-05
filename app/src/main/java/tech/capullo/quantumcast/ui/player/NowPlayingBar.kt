@@ -29,7 +29,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
-import tech.capullo.audio.ui.DeviceSilenceText
 import tech.capullo.source.radiobrowser.data.model.TrackLookup
 
 private fun countryCodeToFlag(code: String): String {
@@ -45,6 +44,8 @@ fun NowPlayingBar(
     latestTrack: TrackLookup? = null,
     rotationState: RotationState = RotationState(),
     isSnapclientMode: Boolean = false,
+    /** The host this phone joined; empty on a broadcaster. */
+    snapclientHost: String = "",
     streamCanGoNext: Boolean = false,
     streamCanGoPrevious: Boolean = false,
     isStreamLocked: Boolean = false,
@@ -152,12 +153,12 @@ fun NowPlayingBar(
                                 modifier = Modifier.basicMarquee(iterations = Int.MAX_VALUE),
                             )
                         }
-                        // Silent on this device after a disconnect: say why the button shows Play
-                        // while the broadcast plays for the others.
-                        val silentHere = state.silence.silentHere
-                        if (silentHere) {
+                        // This phone is silent while the station plays, or a join has not
+                        // connected: say why the button shows what it shows.
+                        val clientLine = LocalClientText.barLine(state, snapclientHost)
+                        if (clientLine != null) {
                             Text(
-                                text = DeviceSilenceText.silentLine(state.silence.cause),
+                                text = clientLine,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
