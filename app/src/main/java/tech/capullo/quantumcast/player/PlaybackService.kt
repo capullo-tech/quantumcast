@@ -144,6 +144,7 @@ class PlaybackService : Service() {
          * The audio focus went to another app and the local client stopped for it, while the
          * broadcast, or the station this phone joined, goes on for the others. False again once
          * a client starts, the focus comes back, or the client is stopped for another reason.
+         * The rotation countdown waits while it is true.
          */
         val focusLost: Boolean = false,
         val snapcastGroups: List<tech.capullo.audio.snapcast.Group> = emptyList(),
@@ -995,12 +996,6 @@ class PlaybackService : Service() {
     var onStationError: (() -> Unit)? = null
     var onStationPlaying: (() -> Unit)? = null
 
-    // Notifies the VM that audio focus was lost (true) / regained (false) so the rotation
-    // countdown can pause while another app owns this phone's speaker - otherwise a
-    // backgrounded, focus-lost QC advances the station on the timer and re-grabs focus,
-    // stealing audio from the foreground app.
-    var onFocusPausedChanged: ((Boolean) -> Unit)? = null
-
     private var errorAudioJob: Job? = null
 
     private var bufferingTimeoutJob: Job? = null
@@ -1061,15 +1056,11 @@ class PlaybackService : Service() {
     private val audioFocus by lazy {
         AudioFocusController(
             this,
-            onPause = {
-                stopLocalSnapclient(focusLost = true)
-                onFocusPausedChanged?.invoke(true)
-            },
+            onPause = { stopLocalSnapclient(focusLost = true) },
             onResume = {
                 // Also when no client starts below (silent here, the broadcast has ended).
                 _state.update { it.copy(focusLost = false) }
                 startLocalSnapclient()
-                onFocusPausedChanged?.invoke(false)
             },
         )
     }
