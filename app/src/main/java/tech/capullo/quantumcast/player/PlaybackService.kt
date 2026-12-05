@@ -83,6 +83,8 @@ import tech.capullo.audio.snapcast.Snapclient
 import tech.capullo.audio.snapcast.Snapserver
 import tech.capullo.audio.snapcast.SnapserverPorts
 import tech.capullo.audio.snapcast.firstArtist
+import tech.capullo.audio.snapcast.isLocal
+import tech.capullo.audio.snapcast.isLocalClientId
 import tech.capullo.audio.snapcast.othersListening
 import tech.capullo.audio.snapcast.withoutReferenceTaps
 import tech.capullo.audio.tunnel.TunnelManager
@@ -558,7 +560,7 @@ class PlaybackService : Service() {
         val connected = _state.value.snapcastGroups.flatMap { it.clients }.filter { it.connected }
         val localId = snapclient?.storedHostId.orEmpty()
         val target = connected.firstOrNull { targetName != null && it.config.name == targetName }
-            ?: connected.firstOrNull { localId.isEmpty() || !it.id.contains(localId) }
+            ?: connected.firstOrNull { !it.isLocal(localId) }
         calibrationJob = scope.launch {
             val ring = tech.capullo.audio.calibration.ReferencePcmRing()
             val mic = tech.capullo.audio.calibration.MicCapture(this@PlaybackService)
@@ -715,7 +717,7 @@ class PlaybackService : Service() {
         // beside the mic, and it is the one whose latency must stay put.
         val localId = snapclient?.storedHostId.orEmpty()
         val target = connected.firstOrNull { targetName != null && it.config.name == targetName }
-            ?: connected.firstOrNull { localId.isEmpty() || !it.id.contains(localId) }
+            ?: connected.firstOrNull { !it.isLocal(localId) }
             ?: run {
                 Log.w(TAG_CAL, "levelsweep: no target client")
                 return
@@ -891,7 +893,7 @@ class PlaybackService : Service() {
                 snapcastGroups = state.snapcastGroups.map { group ->
                     group.copy(
                         clients = group.clients.map { c ->
-                            if (c.id == localId || c.id.contains(localId) || localId.contains(c.id)) {
+                            if (c.isLocal(localId)) {
                                 c.copy(config = c.config.copy(name = newName))
                             } else {
                                 c
@@ -1310,7 +1312,7 @@ class PlaybackService : Service() {
                 if (!volLatRestored) return@collect
                 val localId = snapclient?.storedHostId?.takeIf { it.isNotEmpty() } ?: return@collect
                 val own = s.snapcastGroups.flatMap { it.clients }
-                    .find { it.id == localId || it.id.contains(localId) } ?: return@collect
+                    .find { it.isLocal(localId) } ?: return@collect
                 val vol = own.config.volume.percent
                 val lat = own.config.latency
                 if (vol != lastPersistedVol || lat != lastPersistedLat) {
@@ -1514,9 +1516,7 @@ class PlaybackService : Service() {
         // and the server would believe it had boosted a speaker that never heard the lease.
         val mine = raw.split(';').firstOrNull { entry ->
             val id = entry.substringBeforeLast(':').substringBeforeLast(':')
-            id.isNotEmpty() &&
-                // Same matching the status path uses: the server's client id may embed the host id.
-                (id == localId || id.contains(localId))
+            isLocalClientId(id, localId)
         } ?: return releaseCalBoost()
         val expiryMs = mine.substringAfterLast(':').toLongOrNull() ?: return
         val percent = mine.substringBeforeLast(':').substringAfterLast(':').toIntOrNull() ?: return
@@ -1555,7 +1555,7 @@ class PlaybackService : Service() {
         if (localChannelTagSet) return
         val localId = snapclient?.storedHostId?.takeIf { it.isNotEmpty() } ?: return
         val client = groups.flatMap { it.clients }
-            .find { it.id == localId || it.id.contains(localId) } ?: return
+            .find { it.isLocal(localId) } ?: return
         localChannelTagSet = true
         val channel = _state.value.snapclientChannel
         val tag = when (channel) {
@@ -1577,7 +1577,7 @@ class PlaybackService : Service() {
     private fun syncLocalChannelFromName(groups: List<tech.capullo.audio.snapcast.Group>) {
         val localId = snapclient?.storedHostId?.takeIf { it.isNotEmpty() } ?: return
         val client = groups.flatMap { it.clients }
-            .find { it.id == localId || it.id.contains(localId) } ?: return
+            .find { it.isLocal(localId) } ?: return
         val tagMatch = Regex("\\s*\\[([LRS])\\]$").find(client.config.name)?.groupValues?.get(1) ?: return
         val newChannel = when (tagMatch) {
             "L" -> "left"
@@ -1599,7 +1599,7 @@ class PlaybackService : Service() {
     private fun restoreOrPersistOwnVolLat(groups: List<tech.capullo.audio.snapcast.Group>) {
         val localId = snapclient?.storedHostId?.takeIf { it.isNotEmpty() } ?: return
         val own = groups.flatMap { it.clients }
-            .find { it.id == localId || it.id.contains(localId) } ?: return
+            .find { it.isLocal(localId) } ?: return
         val vol = own.config.volume.percent
         val lat = own.config.latency
         if (!volLatRestored) {
@@ -1671,8 +1671,7 @@ class PlaybackService : Service() {
         }
 
         // If this is our own local client, also switch the audio channel
-        val localId = snapclient?.storedHostId?.takeIf { it.isNotEmpty() }
-        if (localId != null && (clientId == localId || clientId.contains(localId) || localId.contains(clientId))) {
+        if (isLocalClientId(clientId, snapclient?.storedHostId.orEmpty())) {
             _state.update { it.copy(snapclientChannel = channel) }
             snapclient?.setChannel(channel)
             scope.launch { settingsRepository.setSnapclientChannel(channel) }
