@@ -233,12 +233,13 @@ class RadioViewModel @Inject constructor(
 
     private var playbackService: PlaybackService? = null
 
-    // Set from PlaybackService's audio-focus callbacks (SEPARATE from the user-driven
-    // timerPaused): pauses the rotation countdown while another app owns this phone's
-    // audio, so a focus-lost QC never advances the station and steals focus back.
-    // Kept distinct from timerPaused so regaining focus never un-pauses a station the
-    // USER paused.
-    @Volatile private var focusPaused = false
+    // Another app owns this phone's audio and the local client stopped for it: the rotation
+    // countdown waits, so a focus-lost QC never advances the station and steals the focus
+    // back. Read from the service's state, which also ends when the focus is given up without
+    // a gain (the speaker release after a long pause, the end of a broadcast). A flag set from
+    // the focus callbacks stayed true there, and the countdown did not run again. Apart from
+    // timerPaused, so that regaining the focus never lifts the user's hold.
+    private val focusLost: Boolean get() = playbackService?.state?.value?.focusLost == true
 
     private var serviceStateJob: Job? = null
     private var mediaProgressJob: Job? = null
@@ -321,7 +322,6 @@ class RadioViewModel @Inject constructor(
             svc.onSkipPrevRequested = { viewModelScope.launch { skipPrevStation() } }
             svc.onPlayRequested = { fromThisPhone -> viewModelScope.launch { resume(fromThisPhone) } }
             svc.onPauseRequested = { byRequest -> viewModelScope.launch { pause(byRequest) } }
-            svc.onFocusPausedChanged = { focusPaused = it }
             svc.onStationError = { viewModelScope.launch { handleStationError() } }
             svc.onMediaEnded = { viewModelScope.launch { onRecordingEnded() } }
             svc.onStationPlaying = { retries.onPlaying() }
@@ -421,10 +421,8 @@ class RadioViewModel @Inject constructor(
             playbackService?.onSkipPrevRequested = null
             playbackService?.onPlayRequested = null
             playbackService?.onPauseRequested = null
-            playbackService?.onFocusPausedChanged = null
             playbackService?.onStationError = null
             playbackService = null
-            focusPaused = false
             serviceStateJob?.cancel()
             // The mirror gates the QR dialog's Cloudflare chip: no service, no broadcast to link to.
             _isBroadcasting.value = false
@@ -933,9 +931,9 @@ class RadioViewModel @Inject constructor(
             val signal = withTimeoutOrNull(tickMs) { skipChannel.receive() }
             if (signal != null) return signal
             // Advance the countdown only when neither the user's hold (timerPaused), a paused
-            // audio (audioPaused) nor an audio-focus loss (focusPaused) has stopped it.
+            // audio (audioPaused) nor an audio-focus loss (focusLost) has stopped it.
             val st = _rotationState.value
-            if (!st.timerPaused && !st.audioPaused && !focusPaused) elapsed += tickMs
+            if (!st.timerPaused && !st.audioPaused && !focusLost) elapsed += tickMs
         }
         return CountdownResult.Next
     }
