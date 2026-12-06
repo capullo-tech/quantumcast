@@ -34,8 +34,10 @@ import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
+import tech.capullo.audio.calibration.FileCalibrationLog
 import tech.capullo.audio.snapcast.DiscoveredSnapserver
 import tech.capullo.audio.snapcast.JoinUrl
 import tech.capullo.audio.snapcast.SnapserverDiscoveryManager
@@ -232,6 +234,27 @@ class MainActivity : ComponentActivity() {
                     Log.i("QcPlaylists", "${p.station.id} ${p.station.name} ${p.trackCount}/${p.youtubeCount}")
                 }
             }
+            // Copy the calibration log to /sdcard/Android/data/<pkg>/files/, where adb can read
+            // it. It holds every line the calibrator logged, the measurements too, and it is still
+            // there when logcat has turned over or the system has killed the app. It needs no
+            // broadcast. am start ... --es dbg callog ; adb logcat -s QcCalLog
+            "callog" -> lifecycleScope.launch(Dispatchers.IO) { exportCalibrationLog() }
+        }
+    }
+
+    private fun exportCalibrationLog() {
+        val tag = "QcCalLog"
+        val dir = getExternalFilesDir(null)
+        if (dir == null) {
+            Log.w(tag, "no external files dir")
+            return
+        }
+        try {
+            val copies = FileCalibrationLog(this).exportTo(dir)
+            if (copies.isEmpty()) Log.i(tag, "no calibration has logged a line yet")
+            copies.forEach { Log.i(tag, "${it.absolutePath} ${it.length()} bytes") }
+        } catch (e: java.io.IOException) {
+            Log.w(tag, "copy failed", e)
         }
     }
 

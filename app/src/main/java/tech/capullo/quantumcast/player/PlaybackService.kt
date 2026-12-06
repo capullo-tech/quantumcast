@@ -63,6 +63,7 @@ import kotlinx.coroutines.withContext
 import tech.capullo.audio.calibration.AndroidOsVolume
 import tech.capullo.audio.calibration.FileCalibrationHistory
 import tech.capullo.audio.calibration.FileCalibrationJournal
+import tech.capullo.audio.calibration.FileCalibrationLog
 import tech.capullo.audio.calibration.FileOsVolumeJournal
 import tech.capullo.audio.calibration.FileVolumeUndo
 import tech.capullo.audio.contracts.NowPlaying
@@ -361,6 +362,7 @@ class PlaybackService : Service() {
             journal = calibrationJournal,
             history = calibrationHistory,
             volumeUndo = calibrationVolumeUndo,
+            runLog = calibrationLog,
         )
     }
 
@@ -385,6 +387,9 @@ class PlaybackService : Service() {
 
     // Pre-balance volumes, so the balance's persistent writes are one action away from reverted.
     private val calibrationVolumeUndo by lazy { FileVolumeUndo(this) }
+
+    // What a calibration logged, kept when logcat has turned over. `--es dbg callog` copies it out.
+    private val calibrationLog by lazy { FileCalibrationLog(this) }
 
     /** This device's OS media-volume boost, the knob with real headroom when a client is too quiet
      *  to attribute (the snapclient SW gain is already 100% by default). Leased: the calibrating
