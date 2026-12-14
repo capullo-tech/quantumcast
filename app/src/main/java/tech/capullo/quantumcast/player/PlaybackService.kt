@@ -61,6 +61,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import tech.capullo.audio.calibration.AndroidOsVolume
+import tech.capullo.audio.calibration.FileAlignmentMemory
 import tech.capullo.audio.calibration.FileCalibrationHistory
 import tech.capullo.audio.calibration.FileCalibrationJournal
 import tech.capullo.audio.calibration.FileCalibrationLog
@@ -317,6 +318,12 @@ class PlaybackService : Service() {
     // can read it synchronously; applied on the next broadcast start.
     @Volatile private var snapserverFixedPort: Int = 0
 
+    // Settings: whether an ultrasound calibration raises every phone's media volume, and to what.
+    @Volatile private var calibrationRaiseVolume: Boolean = true
+
+    @Volatile private var calibrationMaxVolumePercent: Int =
+        tech.capullo.audio.calibration.UltrasoundCalibrator.DEFAULT_BOOST_CEILING_PERCENT
+
     // --- Acoustic sync calibration (mic vs broadcast-PCM cross-correlation) ---
 
     /**
@@ -363,6 +370,9 @@ class PlaybackService : Service() {
             history = calibrationHistory,
             volumeUndo = calibrationVolumeUndo,
             runLog = calibrationLog,
+            alignment = calibrationAligned,
+            raiseVolumes = { calibrationRaiseVolume },
+            boostCeilingPercent = { calibrationMaxVolumePercent },
         )
     }
 
@@ -391,6 +401,11 @@ class PlaybackService : Service() {
     // What a calibration logged, kept when logcat has turned over. `--es dbg callog` copies it out.
     private val calibrationLog by lazy { FileCalibrationLog(this) }
 
+    // What the ultrasound runs learned per speaker (latency, probe, place, drift). The host
+    // forgets a speaker when its client connects again (it may play through another output), all
+    // of them when this phone's own output changes and on "start fresh".
+    private val calibrationAligned by lazy { FileAlignmentMemory(this) }
+
     /** This device's OS media-volume boost, the knob with real headroom when a client is too quiet
      *  to attribute (the snapclient SW gain is already 100% by default). Leased: the calibrating
      *  server refreshes it while it works, and it restores itself if that stops — see
@@ -404,8 +419,15 @@ class PlaybackService : Service() {
      *  Rides [buildSnapNowPlaying]'s extras out to every client. */
     @Volatile private var calBoostLease: String? = null
 
-    /** Requires RECORD_AUDIO already granted (Settings UI requests it before calling). */
-    fun startSyncCalibration() {
+    /**
+     * Requires RECORD_AUDIO already granted (Settings UI requests it before calling).
+     *
+     * While this device broadcasts, the run is the ultrasound one: probes mixed into this server's
+     * stream, one speaker at a time; nothing follows it. A client has no stream to mix into and
+     * gets the music run, and so does a broadcaster asked for [music] (only the rig's
+     * `--es dbg calibrate --ez music true` does).
+     */
+    fun startSyncCalibration(music: Boolean = false) {
         // BUSY covers the diagnostics too. micz, pcmdump and levelsweep share calibrationJob as a
         // mutex, and the host keeps its own job, so checking only one of the two would let a
         // diagnostic and a calibration record the room at the same time — two recorders, one of
@@ -431,7 +453,22 @@ class PlaybackService : Service() {
             }
             if (snapclient == null || st.snapclientHost.isEmpty()) return calHost.refuse("snapclient not running")
         }
-        calHost.start(scope)
+        val probes = if (!music && pcmSink != null) snapserver?.probes else null
+        if (probes == null) Log.i("SyncCalibrator", "calibrate: the music run")
+        calHost.start(scope, probes)
+    }
+
+    /** Forgets what the ultrasound runs learned and sets every connected speaker's latency to 0.
+     *  Only while this phone broadcasts; says what it did in a toast, also when it refused. */
+    fun startFreshCalibration() {
+        val text = when {
+            calibrationBusy() -> "A calibration is running: start fresh after it"
+            calHost.startFresh(scope, broadcasting = pcmSink != null && snapserver != null) ->
+                "Every speaker forgotten and at latency 0. Calibrate to align them again"
+            else -> (calHost.state.value as? tech.capullo.audio.calibration.SyncCalibrator.State.Failed)?.reason
+                ?: "Start fresh did not run"
+        }
+        Handler(Looper.getMainLooper()).post { Toast.makeText(this, text, Toast.LENGTH_LONG).show() }
     }
 
     /** True while a calibration OR a diagnostic is recording. */
@@ -1147,9 +1184,13 @@ class PlaybackService : Service() {
             onDisconnected = {
                 // A calibration that runs has lost its reference speaker: this phone's output.
                 calHost.stop(DeviceSilenceText.CALIBRATION_STOPPED)
+                scope.launch { calHost.forgetAllSpeakers() }
                 deviceSilence.onOutputDisconnected()
             },
-            onConnected = { deviceSilence.onOutputConnected() },
+            onConnected = {
+                scope.launch { calHost.forgetAllSpeakers() }
+                deviceSilence.onOutputConnected()
+            },
         )
     }
 
@@ -1297,6 +1338,8 @@ class PlaybackService : Service() {
                 balanceProcessor.balance = it.balance
                 agcProcessor.enabled = it.normalizationEnabled
                 snapserverFixedPort = it.snapserverFixedPort
+                calibrationRaiseVolume = it.calibrationRaiseVolume
+                calibrationMaxVolumePercent = it.calibrationMaxVolumePercent
             }
         }
         // Public-link tunnel: runs only while the snapserver (and thus the web player's HTTP port)
@@ -2562,6 +2605,9 @@ class PlaybackService : Service() {
                     // made from the web UI are never applied by the app.
                     is tech.capullo.audio.snapcast.ClientOnNameChanged,
                     -> {
+                        if (notif is tech.capullo.audio.snapcast.ClientOnConnect) {
+                            calHost.forgetSpeaker(notif.params.id)
+                        }
                         scope.launch { snapcastControl?.sendGetStatus() }
                     }
                     else -> {}
