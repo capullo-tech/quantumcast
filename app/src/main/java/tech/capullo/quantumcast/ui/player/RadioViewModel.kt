@@ -254,12 +254,17 @@ class RadioViewModel @Inject constructor(
     )
         private set
 
-    fun startSyncCalibration() {
-        playbackService?.startSyncCalibration() ?: run {
+    fun startSyncCalibration(music: Boolean = false) {
+        playbackService?.startSyncCalibration(music) ?: run {
             calibrationState = tech.capullo.audio.calibration.SyncCalibrator.State.Failed(
                 "playback service not bound",
             )
         }
+    }
+
+    /** Forget what the calibrations learned and set every speaker's latency to 0. */
+    fun startFreshCalibration() {
+        playbackService?.startFreshCalibration()
     }
 
     /** Debug rig tool: one non-mutating mic measurement, logs peak z + level (dBFS). */

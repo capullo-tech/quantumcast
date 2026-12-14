@@ -183,7 +183,13 @@ class MainActivity : ComponentActivity() {
             // Optional --es url / --es name pin the program material, which materially changes how
             // sharply the calibration correlates. am start ... --es dbg snaptest --es url <stream>
             "snaptest" -> vm.startSnapTest(intent.getStringExtra("url"), intent.getStringExtra("name"))
-            "calibrate" -> vm.startSyncCalibration() // rig testing: am start ... --es dbg calibrate
+            // Rig testing: the ultrasound run, as the calibrate button starts it while this phone
+            // broadcasts, or with `--ez music true` the music run.
+            // am start ... --es dbg calibrate [--ez music true]
+            "calibrate" -> vm.startSyncCalibration(music = intent.getBooleanExtra("music", false))
+            // Forget what the calibrations learned, every speaker's latency to 0.
+            // am start ... --es dbg startfresh
+            "startfresh" -> vm.startFreshCalibration()
             // Non-mutating single measurement; logs peak z + level (dBFS) for a volume sweep.
             // am start ... --es dbg micz
             "micz" -> vm.measureOnce()
@@ -443,12 +449,8 @@ private fun RadioApp(
                 if (granted) vm.startSyncCalibration() else micPermission.launch(android.Manifest.permission.RECORD_AUDIO)
             },
             calibrationRunning = vm.calibrationState is tech.capullo.audio.calibration.SyncCalibrator.State.Running,
-            calibrationStatus = when (val cs = vm.calibrationState) {
-                is tech.capullo.audio.calibration.SyncCalibrator.State.Idle -> ""
-                is tech.capullo.audio.calibration.SyncCalibrator.State.Running -> cs.message
-                is tech.capullo.audio.calibration.SyncCalibrator.State.Done -> "Calibrated: ${cs.summary}"
-                is tech.capullo.audio.calibration.SyncCalibrator.State.Failed -> "Calibration failed: ${cs.reason}"
-            },
+            onStartFresh = (vm::startFreshCalibration).takeIf { isBroadcasting },
+            calibrationStatus = tech.capullo.audio.ui.calibrationStatusText(vm.calibrationState),
             shareService = settings.shareService,
             onSetShareService = vm::setShareService,
             modifier = Modifier.fillMaxSize().graphicsLayer { alpha = detailAlpha.value },
@@ -633,6 +635,9 @@ private fun RadioApp(
                         onSetWebAutoplay = { vm.updateSetting { setWebAutoplay(it) } },
                         onSetResumeOnReconnect = { vm.updateSetting { setResumeOnReconnect(it) } },
                         onSetReconnectWindowMin = { vm.updateSetting { setReconnectWindowMin(it) } },
+                        onSetCalibrationRaiseVolume = { vm.updateSetting { setCalibrationRaiseVolume(it) } },
+                        onSetCalibrationMaxVolumePercent = { vm.updateSetting { setCalibrationMaxVolumePercent(it) } },
+                        onStartFreshCalibration = (vm::startFreshCalibration).takeIf { isBroadcasting },
                         onSetResumeOnAppOpen = { vm.updateSetting { setResumeOnAppOpen(it) } },
                         onSetMaxHistorySongs = { vm.updateSetting { setMaxHistorySongs(it) } },
                         onExportFavorites = { uri, m3u -> vm.exportFavorites(uri, m3u) },

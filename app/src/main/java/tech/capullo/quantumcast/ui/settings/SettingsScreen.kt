@@ -56,6 +56,10 @@ fun SettingsScreen(
     onSetWebAutoplay: (Boolean) -> Unit = {},
     onSetResumeOnReconnect: (Boolean) -> Unit = {},
     onSetReconnectWindowMin: (Int) -> Unit = {},
+    onSetCalibrationRaiseVolume: (Boolean) -> Unit = {},
+    onSetCalibrationMaxVolumePercent: (Int) -> Unit = {},
+    // Null hides "Start fresh": only the phone that broadcasts can start fresh.
+    onStartFreshCalibration: (() -> Unit)? = null,
     onSetResumeOnAppOpen: (Boolean) -> Unit = {},
     onSetMaxHistorySongs: (Int) -> Unit = {},
     onExportFavorites: (Uri, Boolean) -> Unit = { _, _ -> },
@@ -245,6 +249,57 @@ fun SettingsScreen(
                     step = 5,
                     onValueChange = onSetSleepTimerMinutes,
                 )
+            }
+
+            item { HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp)) }
+            item { SectionHeader("Speaker calibration") }
+
+            item {
+                ToggleRow(
+                    label = "Raise phone volumes while calibrating",
+                    description = "Every phone's media volume goes up for the calibration, then back. " +
+                        "A phone at 0 stays at 0",
+                    checked = settings.calibrationRaiseVolume,
+                    onToggle = onSetCalibrationRaiseVolume,
+                )
+            }
+
+            if (settings.calibrationRaiseVolume) {
+                item {
+                    StepperRow(
+                        label = "Volume while calibrating",
+                        description = "Percent of each phone's range. A phone already louder stays as it is",
+                        value = settings.calibrationMaxVolumePercent,
+                        range = 20..100,
+                        step = 10,
+                        onValueChange = onSetCalibrationMaxVolumePercent,
+                    )
+                }
+            }
+
+            onStartFreshCalibration?.let { startFresh ->
+                item {
+                    var confirm by remember { mutableStateOf(false) }
+                    if (confirm) {
+                        tech.capullo.audio.ui.StartFreshDialog(onConfirm = startFresh, onDismiss = { confirm = false })
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { confirm = true }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Start fresh", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Forget what calibrations learned about each speaker and set every latency to 0",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
             }
 
             item { HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp)) }
