@@ -373,6 +373,7 @@ class PlaybackService : Service() {
             alignment = calibrationAligned,
             raiseVolumes = { calibrationRaiseVolume },
             boostCeilingPercent = { calibrationMaxVolumePercent },
+            setChannel = { id, channel -> setClientChannel(id, channel) },
         )
     }
 
@@ -1687,18 +1688,44 @@ class PlaybackService : Service() {
         scope.launch { changeClientChannelInternal(clientId, channel) }
     }
 
-    private fun changeClientChannelInternal(clientId: String, channel: String) {
+    /** [client]'s name with the tag of [channel] ("left", "right" or "stereo"). */
+    private fun channelName(client: tech.capullo.audio.snapcast.Client, channel: String): String {
         val tag = when (channel) {
             "left" -> "[L]"
             "right" -> "[R]"
             else -> "[S]"
         }
+        val baseName = client.config.name.replace(Regex("\\s*\\[[LRS]\\]$"), "").trim()
+            .ifBlank { client.host.name.ifBlank { client.host.ip } }
+        return "$baseName $tag"
+    }
+
+    /**
+     * The calibration's channel control: [clientId] plays [channel], as [changeClientChannelInternal]
+     * sets it, but sent from the caller's coroutine, in order with the run's mutes, and without a
+     * status request of its own (the host asks for one when the run ends). This device's own
+     * client gets the channel on its player directly: the server does not tell the session that
+     * renamed a client.
+     */
+    private suspend fun setClientChannel(clientId: String, channel: String) {
+        val client = _state.value.snapcastGroups.flatMap { it.clients }.find { it.id == clientId } ?: run {
+            Log.w(TAG, "channel $channel for $clientId: no such client")
+            return
+        }
+        val newName = channelName(client, channel)
+        snapcastControl?.sendSetClientName(clientId, newName)
+        if (isLocalClientId(clientId, snapclient?.storedHostId.orEmpty())) {
+            _state.update { it.copy(snapclientChannel = channel) }
+            snapclient?.setChannel(channel)
+            settingsRepository.setSnapclientChannel(channel)
+        }
+    }
+
+    private fun changeClientChannelInternal(clientId: String, channel: String) {
         val client = _state.value.snapcastGroups.flatMap { it.clients }
             .find { it.id == clientId || it.id.contains(clientId) || clientId.contains(it.id) }
-        val baseName = client?.config?.name?.replace(Regex("\\s*\\[[LRS]\\]$"), "")?.trim()
-            ?.ifBlank { client.host.name.ifBlank { client.host.ip } }
             ?: return
-        val newName = "$baseName $tag"
+        val newName = channelName(client, channel)
         Log.d(TAG, "Updating channel tag for $clientId: $newName")
 
         // Optimistic update so badge refreshes immediately
@@ -2485,10 +2512,11 @@ class PlaybackService : Service() {
             .also { snapcastControl = it }
         snapcastControlJob = scope.launch {
             client.initialize()
-            // Undo any calibration run a process death interrupted: restore the journaled
-            // pre-run latencies AND volumes before anything else touches them (a killed pair
-            // round could have left an "other" client muted). No-op when clean.
-            calHost.recoverInterrupted()
+            // Undo any calibration run a process death interrupted, once the first status is in
+            // (a run's channel tags are put back on the names it holds): the journaled pre-run
+            // latencies, volumes and tags, before any run can start (none can without clients).
+            // No-op when clean.
+            var recoverPending = true
             client.notifications.collect { notif ->
                 when (notif) {
                     is tech.capullo.audio.snapcast.ServerGetStatusResponse -> {
@@ -2518,6 +2546,10 @@ class PlaybackService : Service() {
                         maybeSetInitialChannelTag(groups)
                         syncLocalChannelFromName(groups)
                         restoreOrPersistOwnVolLat(groups)
+                        if (recoverPending) {
+                            recoverPending = false
+                            calHost.recoverInterrupted()
+                        }
                         // Read current stream state on connect (so NowPlaying shows immediately)
                         val activeStreamId = groups.firstOrNull()?.streamId
                         notif.result.server.streams
