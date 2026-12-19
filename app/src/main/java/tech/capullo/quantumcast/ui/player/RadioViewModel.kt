@@ -9,6 +9,7 @@ import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -440,7 +441,11 @@ class RadioViewModel @Inject constructor(
 
     fun connectPlayer() {
         val ctx = context
-        ctx.startService(Intent(ctx, PlaybackService::class.java))
+        // A foreground-service start, not startService: the activity can be created while the
+        // phone sleeps (screen off, the uid idle), and Android 8+ then refuses a plain startService
+        // with "Not allowed to start service" (OnePlus 3T, Android 11, 2026-12-07). The service
+        // calls startForeground in its own onCreate, as this call requires.
+        ContextCompat.startForegroundService(ctx, Intent(ctx, PlaybackService::class.java))
         ctx.bindService(Intent(ctx, PlaybackService::class.java), serviceConnection, Context.BIND_AUTO_CREATE)
     }
 
