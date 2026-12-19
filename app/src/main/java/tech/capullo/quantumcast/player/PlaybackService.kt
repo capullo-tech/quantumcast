@@ -84,6 +84,7 @@ import tech.capullo.audio.snapcast.SnapcastStreamControl
 import tech.capullo.audio.snapcast.Snapclient
 import tech.capullo.audio.snapcast.Snapserver
 import tech.capullo.audio.snapcast.SnapserverPorts
+import tech.capullo.audio.snapcast.deviceState
 import tech.capullo.audio.snapcast.firstArtist
 import tech.capullo.audio.snapcast.isLocal
 import tech.capullo.audio.snapcast.isLocalClientId
@@ -346,6 +347,7 @@ class PlaybackService : Service() {
                         latencyMs = it.config.latency,
                         volumePercent = it.config.volume.percent,
                         muted = it.config.volume.muted,
+                        outputVolume = it.deviceState.outputVolume,
                     )
                 }
             },
@@ -2621,6 +2623,40 @@ class PlaybackService : Service() {
                                         clients = group.clients.map { client ->
                                             if (client.id == notif.params.clientId) {
                                                 client.copy(config = client.config.copy(latency = notif.params.latency))
+                                            } else {
+                                                client
+                                            }
+                                        },
+                                    )
+                                },
+                            )
+                        }
+                    }
+                    // What a phone reports about itself (its media volume, its output): the
+                    // ultrasound run skips one at volume 0, and the device list shows both.
+                    is tech.capullo.audio.snapcast.ClientOnStateChanged -> {
+                        _state.update { state ->
+                            state.copy(
+                                snapcastGroups = state.snapcastGroups.map { group ->
+                                    group.copy(
+                                        clients = group.clients.map { client ->
+                                            if (client.id == notif.params.clientId) client.copy(state = notif.params.state) else client
+                                        },
+                                    )
+                                },
+                            )
+                        }
+                    }
+                    // Nothing sets a channel this way yet (the apps tag the name); kept in step
+                    // so that the status this service holds is the server's.
+                    is tech.capullo.audio.snapcast.ClientOnChannelChanged -> {
+                        _state.update { state ->
+                            state.copy(
+                                snapcastGroups = state.snapcastGroups.map { group ->
+                                    group.copy(
+                                        clients = group.clients.map { client ->
+                                            if (client.id == notif.params.clientId) {
+                                                client.copy(config = client.config.copy(channel = notif.params.channel))
                                             } else {
                                                 client
                                             }
