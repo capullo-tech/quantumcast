@@ -348,6 +348,7 @@ class PlaybackService : Service() {
                         volumePercent = it.config.volume.percent,
                         muted = it.config.volume.muted,
                         outputVolume = it.deviceState.outputVolume,
+                        outputType = it.deviceState.outputType,
                     )
                 }
             },
