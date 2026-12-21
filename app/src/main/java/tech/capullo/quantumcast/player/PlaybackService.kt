@@ -375,7 +375,6 @@ class PlaybackService : Service() {
             alignment = calibrationAligned,
             raiseVolumes = { calibrationRaiseVolume },
             boostCeilingPercent = { calibrationMaxVolumePercent },
-            setChannel = { id, channel -> setClientChannel(id, channel) },
         )
     }
 
@@ -1702,27 +1701,6 @@ class PlaybackService : Service() {
         return "$baseName $tag"
     }
 
-    /**
-     * The calibration's channel control: [clientId] plays [channel], as [changeClientChannelInternal]
-     * sets it, but sent from the caller's coroutine, in order with the run's mutes, and without a
-     * status request of its own (the host asks for one when the run ends). This device's own
-     * client gets the channel on its player directly: the server does not tell the session that
-     * renamed a client.
-     */
-    private suspend fun setClientChannel(clientId: String, channel: String) {
-        val client = _state.value.snapcastGroups.flatMap { it.clients }.find { it.id == clientId } ?: run {
-            Log.w(TAG, "channel $channel for $clientId: no such client")
-            return
-        }
-        val newName = channelName(client, channel)
-        snapcastControl?.sendSetClientName(clientId, newName)
-        if (isLocalClientId(clientId, snapclient?.storedHostId.orEmpty())) {
-            _state.update { it.copy(snapclientChannel = channel) }
-            snapclient?.setChannel(channel)
-            settingsRepository.setSnapclientChannel(channel)
-        }
-    }
-
     private fun changeClientChannelInternal(clientId: String, channel: String) {
         val client = _state.value.snapcastGroups.flatMap { it.clients }
             .find { it.id == clientId || it.id.contains(clientId) || clientId.contains(it.id) }
@@ -2514,10 +2492,9 @@ class PlaybackService : Service() {
             .also { snapcastControl = it }
         snapcastControlJob = scope.launch {
             client.initialize()
-            // Undo any calibration run a process death interrupted, once the first status is in
-            // (a run's channel tags are put back on the names it holds): the journaled pre-run
-            // latencies, volumes and tags, before any run can start (none can without clients).
-            // No-op when clean.
+            // Undo any calibration run a process death interrupted, once the first status is in:
+            // the journaled pre-run latencies and volumes, before any run can start (none can
+            // without clients). No-op when clean.
             var recoverPending = true
             client.notifications.collect { notif ->
                 when (notif) {
