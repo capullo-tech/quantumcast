@@ -38,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import tech.capullo.audio.calibration.FileCalibrationLog
+import tech.capullo.audio.calibration.levelReport
 import tech.capullo.audio.snapcast.DiscoveredSnapserver
 import tech.capullo.audio.snapcast.JoinUrl
 import tech.capullo.audio.snapcast.SnapserverDiscoveryManager
@@ -451,6 +452,7 @@ private fun RadioApp(
             calibrationRunning = vm.calibrationState is tech.capullo.audio.calibration.SyncCalibrator.State.Running,
             onStartFresh = (vm::startFreshCalibration).takeIf { isBroadcasting },
             calibrationStatus = tech.capullo.audio.ui.calibrationStatusText(vm.calibrationState),
+            levelReport = vm.calibrationState.levelReport,
             shareService = settings.shareService,
             onSetShareService = vm::setShareService,
             modifier = Modifier.fillMaxSize().graphicsLayer { alpha = detailAlpha.value },
