@@ -52,10 +52,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -379,10 +382,26 @@ class PlaybackService : Service() {
         )
     }
 
-    /** The running calibration, straight from the host. Refusals decided here are published on the
-     *  same flow via [CalibrationHost.refuse], so the UI has one source of truth. */
-    val calibrationState: StateFlow<tech.capullo.audio.calibration.SyncCalibrator.State>
-        get() = calHost.state
+    /** The calibration the sheet shows: this phone's own run, or, on a phone listening to a
+     *  broadcaster that takes requests, that broadcaster's run as [calAsker] has it. Refusals
+     *  decided here are published on the host's flow via [CalibrationHost.refuse], so the UI has
+     *  one source of truth. */
+    val calibrationState: StateFlow<tech.capullo.audio.calibration.SyncCalibrator.State> by lazy {
+        combine(calHost.state, calAsker.state) { own, asked ->
+            if (asked != null && own !is tech.capullo.audio.calibration.SyncCalibrator.State.Running) asked else own
+        }.stateIn(scope, SharingStarted.Eagerly, calHost.state.value)
+    }
+
+    /** True while this phone listens to a broadcaster that takes calibration requests: its
+     *  calibrate button then asks that broadcaster ([askToCalibrate]). */
+    val calibrationOffered: StateFlow<Boolean> by lazy {
+        calAsker.state.map { it != null }.stateIn(scope, SharingStarted.Eagerly, false)
+    }
+
+    /** A listening phone's requests to the broadcaster, through its own snapclient's state. */
+    private val calAsker by lazy {
+        tech.capullo.audio.calibration.CalibrationAsker(scope, { id -> snapclient?.askCalibration(id) })
+    }
 
     /** Mutex for the DIAGNOSTICS (micz, pcmdump, levelsweep). The calibration keeps its own job
      *  inside the host; [calibrationBusy] checks both. */
@@ -422,15 +441,30 @@ class PlaybackService : Service() {
      *  Rides [buildSnapNowPlaying]'s extras out to every client. */
     @Volatile private var calBoostLease: String? = null
 
+    /** What this broadcaster says to its clients about calibration requests, the JSON of a
+     *  [tech.capullo.audio.calibration.CalibrationOffer]; null while it does not broadcast. Rides
+     *  [buildSnapNowPlaying]'s extras like [calBoostLease]. */
+    @Volatile private var calOffer: String? = null
+
+    /** The last request answered: its id, and why it did not run (null: it ran). */
+    @Volatile private var calAnswer: Pair<String, String?>? = null
+    private var calOfferJob: Job? = null
+
+    /** Per client, the request id answered last: the server hands a client's state on again
+     *  after each of its hellos, and the same id must not run twice. */
+    private val calRequestsAnswered = java.util.concurrent.ConcurrentHashMap<String, String>()
+
     /**
      * Requires RECORD_AUDIO already granted (Settings UI requests it before calling).
      *
      * While this device broadcasts, the run is the ultrasound one: probes mixed into this server's
-     * stream, one speaker at a time; nothing follows it. A client has no stream to mix into and
-     * gets the music run, and so does a broadcaster asked for [music] (only the rig's
-     * `--es dbg calibrate --ez music true` does).
+     * stream, one speaker at a time; nothing follows it. [askedBy]: the listening phone whose
+     * request it answers ([answerCalibrationRequests]). A client has no stream to mix into: its
+     * button asks the broadcaster instead ([askToCalibrate]), and only the rig's
+     * `--es dbg calibrate` still gets it the music run here, as it does a broadcaster asked for
+     * [music] (`--ez music true`).
      */
-    fun startSyncCalibration(music: Boolean = false) {
+    fun startSyncCalibration(music: Boolean = false, askedBy: String? = null) {
         // BUSY covers the diagnostics too. micz, pcmdump and levelsweep share calibrationJob as a
         // mutex, and the host keeps its own job, so checking only one of the two would let a
         // diagnostic and a calibration record the room at the same time — two recorders, one of
@@ -458,7 +492,7 @@ class PlaybackService : Service() {
         }
         val probes = if (!music && pcmSink != null) snapserver?.probes else null
         if (probes == null) Log.i("SyncCalibrator", "calibrate: the music run")
-        calHost.start(scope, probes)
+        calHost.start(scope, probes, askedBy)
     }
 
     /** Forgets what the ultrasound runs learned and sets every connected speaker's latency to 0.
@@ -472,6 +506,45 @@ class PlaybackService : Service() {
                 ?: "Start fresh did not run"
         }
         Handler(Looper.getMainLooper()).post { Toast.makeText(this, text, Toast.LENGTH_LONG).show() }
+    }
+
+    /** A listening phone's calibrate button: asks the broadcaster for its ultrasound run. */
+    fun askToCalibrate() {
+        val st = _state.value
+        if (st.broadcastMode != BroadcastMode.SNAPCLIENT) return
+        calAsker.ask(st.snapclientDisplayName.ifBlank { st.snapclientHost })
+    }
+
+    /**
+     * The requests in [groups] this broadcaster has not answered yet: each is answered once, run
+     * or refused, and the answer goes to every client in the stream metadata. Refused while the
+     * stream is locked (a client may then touch only its own card, and the run mutes and
+     * rewrites every speaker), while a run is going on, and without the microphone permission.
+     */
+    private fun answerCalibrationRequests(groups: List<tech.capullo.audio.snapcast.Group>) {
+        if (_state.value.broadcastMode != BroadcastMode.QUANTUMCAST || calOfferJob == null) return
+        for (client in groups.flatMap { it.clients }) {
+            val id = client.deviceState.calibrate ?: continue
+            if (calRequestsAnswered.put(client.id, id) == id) continue
+            val who = client.config.name.replace(Regex("\\s*\\[[LRS]\\]$"), "").trim().ifBlank { client.host.name }
+            val refused = when {
+                _state.value.isStreamLocked -> "the stream is locked"
+                calibrationBusy() -> "a calibration is already running"
+                checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
+                    android.content.pm.PackageManager.PERMISSION_GRANTED -> "it has no microphone permission"
+                else -> null
+            }
+            Log.i("SyncCalibrator", "calibration asked by $who ($id): ${refused ?: "it runs"}")
+            if (refused == null) startSyncCalibration(askedBy = who)
+            calAnswer = id to refused
+            publishCalOffer(calHost.state.value)
+        }
+    }
+
+    private fun publishCalOffer(state: tech.capullo.audio.calibration.SyncCalibrator.State) {
+        val answer = calAnswer
+        calOffer = tech.capullo.audio.calibration.CalibrationOffer(state, answer?.first, answer?.second).toJson()
+        publishNowPlaying()
     }
 
     /** True while a calibration OR a diagnostic is recording. */
@@ -1544,6 +1617,11 @@ class PlaybackService : Service() {
         }
         // Do NOT call notifyPropertiesChanged() here - echoes back in QUANTUMCAST mode
         applyCalBoost(meta?.calBoost, metadataPresent = meta != null)
+        // The broadcaster's word on calibration requests. Only with metadata, as the boost: a
+        // play or pause carries none and says nothing about it.
+        if (meta != null && _state.value.broadcastMode == BroadcastMode.SNAPCLIENT) {
+            calAsker.onOffer(tech.capullo.audio.calibration.CalibrationOffer.parse(meta.calibration))
+        }
         updateMediaSession()
     }
 
@@ -2403,6 +2481,7 @@ class PlaybackService : Service() {
                 if (st.stationUuid.isNotEmpty()) put("uuid", st.stationUuid)
                 (snapArt?.urlPath ?: snapArtSourceUrl?.takeIf { it.isNotEmpty() })?.let { put("artUrl", it) }
                 calBoostLease?.let { put("calBoost", it) }
+                calOffer?.let { put(tech.capullo.audio.calibration.CalibrationOffer.METADATA_KEY, it) }
             },
         )
     }
@@ -2462,6 +2541,12 @@ class PlaybackService : Service() {
             isStreamLocked = _state.value.isStreamLocked
         }.also { streamControl = it }
         server.start(control)
+        // From here this broadcaster takes calibration requests from its clients and tells them
+        // how its runs go.
+        calAnswer = null
+        calOfferJob = scope.launch {
+            tech.capullo.audio.calibration.CalibrationOffer.paced(calHost.state).collect { publishCalOffer(it) }
+        }
         launchSnapclient(snapserverAddress, ports.streamPort)
         publishNowPlaying()
 
@@ -2530,6 +2615,9 @@ class PlaybackService : Service() {
                             recoverPending = false
                             calHost.recoverInterrupted()
                         }
+                        // After the recovery: a request found in the first status must not
+                        // start a run before it.
+                        answerCalibrationRequests(groups)
                         // Read current stream state on connect (so NowPlaying shows immediately)
                         val activeStreamId = groups.firstOrNull()?.streamId
                         notif.result.server.streams
@@ -2570,6 +2658,7 @@ class PlaybackService : Service() {
                         maybeSetInitialChannelTag(groups)
                         syncLocalChannelFromName(groups)
                         restoreOrPersistOwnVolLat(groups)
+                        if (!recoverPending) answerCalibrationRequests(groups)
                     }
                     is tech.capullo.audio.snapcast.StreamOnProperties -> {
                         val props = notif.params.properties
@@ -2610,8 +2699,9 @@ class PlaybackService : Service() {
                             )
                         }
                     }
-                    // What a phone reports about itself (its media volume, its output): the
-                    // ultrasound run skips one at volume 0, and the device list shows both.
+                    // What a phone reports about itself (its media volume, its output, a
+                    // calibration it asks for): the ultrasound run skips one at volume 0, the
+                    // device list shows both, and a request is answered.
                     is tech.capullo.audio.snapcast.ClientOnStateChanged -> {
                         _state.update { state ->
                             state.copy(
@@ -2624,6 +2714,7 @@ class PlaybackService : Service() {
                                 },
                             )
                         }
+                        if (!recoverPending) answerCalibrationRequests(_state.value.snapcastGroups)
                     }
                     // Nothing sets a channel this way yet (the apps tag the name); kept in step
                     // so that the status this service holds is the server's.
@@ -2763,6 +2854,10 @@ class PlaybackService : Service() {
         deviceSilence.reset()
         streamControl?.stop()
         streamControl = null
+        calOfferJob?.cancel()
+        calOfferJob = null
+        calOffer = null
+        calAsker.onOffer(null)
         snapserverNsd?.stop()
         snapserverNsd = null
         snapcastControlJob?.cancel()
@@ -2924,14 +3019,37 @@ class PlaybackService : Service() {
         return builder.build()
     }
 
+    /**
+     * Foreground with the microphone too, when RECORD_AUDIO is granted: Android 11+ silences the
+     * microphone of an app that is off screen unless its foreground service has that type, and a
+     * calibration a client asks for usually reaches a broadcaster whose screen is off (rig,
+     * 2026-12-22: the razr recorded exact zeros, `silenced:true`). Android gives it only to a
+     * service put in the foreground while the app is on screen; Android 14+ throws instead, and
+     * then the service stays foreground for playback alone. [allowMicOffScreen] asks again from
+     * the screen.
+     */
     private fun startForegroundNotification() {
         val notif = buildNotification()
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            notif,
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0,
-        )
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notif, 0)
+            return
+        }
+        val playback = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            try {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notif, playback or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                return
+            } catch (e: SecurityException) {
+                Log.i(TAG, "foreground for playback only, the microphone not while off screen: ${e.message}")
+            }
+        }
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notif, playback)
+    }
+
+    /** The app is on screen: the foreground service takes the microphone again, so that a
+     *  calibration also records while the app is off screen. See [startForegroundNotification]. */
+    fun allowMicOffScreen() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) startForegroundNotification()
     }
 
     private fun updateNotification() {

@@ -274,6 +274,13 @@ class MainActivity : ComponentActivity() {
         vm.restartingForConfiguration = false
     }
 
+    // On screen: the playback service takes the microphone, so that a calibration a client asks
+    // for records while this phone is off screen later.
+    override fun onResume() {
+        super.onResume()
+        vm.allowMicOffScreen()
+    }
+
     override fun onStop() {
         vm.restartingForConfiguration = isChangingConfigurations
         super.onStop()
@@ -300,7 +307,12 @@ private fun RadioApp(
     val activityContext = androidx.compose.ui.platform.LocalContext.current
     val micPermission = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
-    ) { granted -> if (granted) vm.startSyncCalibration() }
+    ) { granted ->
+        if (granted) {
+            vm.allowMicOffScreen()
+            vm.startSyncCalibration()
+        }
+    }
 
     val searchResults by vm.searchResults.collectAsState()
     val playerState by vm.playerState.collectAsState()
@@ -442,12 +454,18 @@ private fun RadioApp(
             onToggleStreamLock = vm::toggleStreamLock,
             onResetSelf = vm::resetSelf,
             onResetAll = vm::resetAll,
-            onCalibrateSync = {
-                val granted = androidx.core.content.ContextCompat.checkSelfPermission(
-                    activityContext,
-                    android.Manifest.permission.RECORD_AUDIO,
-                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-                if (granted) vm.startSyncCalibration() else micPermission.launch(android.Manifest.permission.RECORD_AUDIO)
+            // The broadcaster runs it; a listening phone asks its broadcaster, while that one
+            // takes requests.
+            onCalibrateSync = if (isBroadcasting) {
+                {
+                    val granted = androidx.core.content.ContextCompat.checkSelfPermission(
+                        activityContext,
+                        android.Manifest.permission.RECORD_AUDIO,
+                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                    if (granted) vm.startSyncCalibration() else micPermission.launch(android.Manifest.permission.RECORD_AUDIO)
+                }
+            } else {
+                (vm::askToCalibrate).takeIf { vm.calibrationOffered }
             },
             calibrationRunning = vm.calibrationState is tech.capullo.audio.calibration.SyncCalibrator.State.Running,
             onStartFresh = (vm::startFreshCalibration).takeIf { isBroadcasting },

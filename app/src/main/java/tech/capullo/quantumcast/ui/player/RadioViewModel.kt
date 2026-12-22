@@ -255,6 +255,11 @@ class RadioViewModel @Inject constructor(
     )
         private set
 
+    // Mirrors PlaybackService.calibrationOffered: this phone listens to a broadcaster that takes
+    // calibration requests, so its calibrate button asks that broadcaster.
+    var calibrationOffered by mutableStateOf(false)
+        private set
+
     fun startSyncCalibration(music: Boolean = false) {
         playbackService?.startSyncCalibration(music) ?: run {
             calibrationState = tech.capullo.audio.calibration.SyncCalibrator.State.Failed(
@@ -266,6 +271,17 @@ class RadioViewModel @Inject constructor(
     /** Forget what the calibrations learned and set every speaker's latency to 0. */
     fun startFreshCalibration() {
         playbackService?.startFreshCalibration()
+    }
+
+    /** A listening phone's calibrate button: asks the broadcaster for its ultrasound run. */
+    fun askToCalibrate() {
+        playbackService?.askToCalibrate()
+    }
+
+    /** The app is on screen: the playback service takes the microphone for a later calibration
+     *  while it is off screen. */
+    fun allowMicOffScreen() {
+        playbackService?.allowMicOffScreen()
     }
 
     /** Debug rig tool: one non-mutating mic measurement, logs peak z + level (dBFS). */
@@ -335,8 +351,12 @@ class RadioViewModel @Inject constructor(
                 appOpenedBeforeBind = false
                 svc.appOpened()
             }
+            // Bound while the app is on screen, mostly: the service takes the microphone then too
+            // (the resume may have come before the bind).
+            svc.allowMicOffScreen()
             calibrationJob?.cancel()
             calibrationJob = viewModelScope.launch {
+                launch { svc.calibrationOffered.collect { calibrationOffered = it } }
                 svc.calibrationState.collect { calibrationState = it }
             }
             customNameJob?.cancel()
