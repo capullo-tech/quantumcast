@@ -69,7 +69,6 @@ import tech.capullo.audio.calibration.FileCalibrationHistory
 import tech.capullo.audio.calibration.FileCalibrationJournal
 import tech.capullo.audio.calibration.FileCalibrationLog
 import tech.capullo.audio.calibration.FileOsVolumeJournal
-import tech.capullo.audio.calibration.FileVolumeUndo
 import tech.capullo.audio.contracts.NowPlaying
 import tech.capullo.audio.contracts.PlaybackController
 import tech.capullo.audio.player.AudioFocusController
@@ -328,14 +327,14 @@ class PlaybackService : Service() {
     @Volatile private var calibrationMaxVolumePercent: Int =
         tech.capullo.audio.calibration.UltrasoundCalibrator.DEFAULT_BOOST_CEILING_PERCENT
 
-    // --- Acoustic sync calibration (mic vs broadcast-PCM cross-correlation) ---
+    // --- Speaker calibration (the ultrasound run) ---
 
     /**
      * The calibration, assembled once instead of at every call site.
      *
      * Everything here that looks app-specific is app-specific: where the journal files live, how a
      * boost lease is published, and which clients this service currently sees. The rest — building
-     * the calibrator, ordering the client list, focus suppression, state mirroring, undo, crash
+     * the calibrator, ordering the client list, focus suppression, state mirroring, crash
      * recovery — is identical in every app on the platform and lives in the library.
      */
     private val calHost by lazy {
@@ -344,7 +343,7 @@ class PlaybackService : Service() {
             control = { snapcastControl },
             connectedClients = {
                 _state.value.snapcastGroups.flatMap { it.clients }.filter { it.connected }.map {
-                    tech.capullo.audio.calibration.SyncCalibrator.CalClient(
+                    tech.capullo.audio.calibration.CalClient(
                         id = it.id,
                         name = it.config.name,
                         latencyMs = it.config.latency,
@@ -362,7 +361,6 @@ class PlaybackService : Service() {
                     .associate { it.id to it.config.latency }
             },
             localClientId = { snapclient?.storedHostId.orEmpty() },
-            reference = { ring -> armReference(ring, "calibrate") },
             publishOsBoost = { targets, leaseMs -> publishCalBoost(targets, leaseMs) },
             // ColorOS signals a focus loss when this app's own recorder opens, which would stop the
             // local snapclient — the reference speaker — mid measurement.
@@ -374,7 +372,6 @@ class PlaybackService : Service() {
             refreshStatus = { snapcastControl?.sendGetStatus() },
             journal = calibrationJournal,
             history = calibrationHistory,
-            volumeUndo = calibrationVolumeUndo,
             runLog = calibrationLog,
             alignment = calibrationAligned,
             raiseVolumes = { calibrationRaiseVolume },
@@ -386,9 +383,9 @@ class PlaybackService : Service() {
      *  broadcaster that takes requests, that broadcaster's run as [calAsker] has it. Refusals
      *  decided here are published on the host's flow via [CalibrationHost.refuse], so the UI has
      *  one source of truth. */
-    val calibrationState: StateFlow<tech.capullo.audio.calibration.SyncCalibrator.State> by lazy {
+    val calibrationState: StateFlow<tech.capullo.audio.calibration.CalibrationState> by lazy {
         combine(calHost.state, calAsker.state) { own, asked ->
-            if (asked != null && own !is tech.capullo.audio.calibration.SyncCalibrator.State.Running) asked else own
+            if (asked != null && own !is tech.capullo.audio.calibration.CalibrationState.Running) asked else own
         }.stateIn(scope, SharingStarted.Eagerly, calHost.state.value)
     }
 
@@ -403,22 +400,11 @@ class PlaybackService : Service() {
         tech.capullo.audio.calibration.CalibrationAsker(scope, { id -> snapclient?.askCalibration(id) })
     }
 
-    /** Mutex for the DIAGNOSTICS (micz, pcmdump, levelsweep). The calibration keeps its own job
-     *  inside the host; [calibrationBusy] checks both. */
-    private var calibrationJob: Job? = null
-
-    // Armed ring for the running calibration. Held here (not by the calibrator) so an
-    // engine restart mid-run re-arms the NEW sink in startEngine and the tap survives.
-    @Volatile private var calibrationTap: tech.capullo.audio.calibration.ReferencePcmRing? = null
-
     // Crash journal for calibration: restored on control connect (undoes a killed run).
     private val calibrationJournal by lazy { FileCalibrationJournal(this) }
 
     // Append-only log of verified corrections (data for a future per-sink damping policy).
     private val calibrationHistory by lazy { FileCalibrationHistory(this) }
-
-    // Pre-balance volumes, so the balance's persistent writes are one action away from reverted.
-    private val calibrationVolumeUndo by lazy { FileVolumeUndo(this) }
 
     // What a calibration logged, kept when logcat has turned over. `--es dbg callog` copies it out.
     private val calibrationLog by lazy { FileCalibrationLog(this) }
@@ -457,20 +443,14 @@ class PlaybackService : Service() {
     /**
      * Requires RECORD_AUDIO already granted (Settings UI requests it before calling).
      *
-     * While this device broadcasts, the run is the ultrasound one: probes mixed into this server's
-     * stream, one speaker at a time; nothing follows it. [askedBy]: the listening phone whose
-     * request it answers ([answerCalibrationRequests]). A client has no stream to mix into: its
-     * button asks the broadcaster instead ([askToCalibrate]), and only the rig's
-     * `--es dbg calibrate` still gets it the music run here, as it does a broadcaster asked for
-     * [music] (`--ez music true`).
+     * The ultrasound run: probes mixed into this server's stream, one speaker at a time; nothing
+     * follows it. Only the phone that broadcasts can run it. [askedBy]: the listening phone whose
+     * request it answers ([answerCalibrationRequests]). A listening phone has no stream to mix
+     * into: its button asks the broadcaster instead ([askToCalibrate]).
      */
-    fun startSyncCalibration(music: Boolean = false, askedBy: String? = null) {
-        // BUSY covers the diagnostics too. micz, pcmdump and levelsweep share calibrationJob as a
-        // mutex, and the host keeps its own job, so checking only one of the two would let a
-        // diagnostic and a calibration record the room at the same time — two recorders, one of
-        // them writing latencies underneath the other.
-        if (calibrationBusy()) {
-            Log.w("SyncCalibrator", "calibrate ignored: a run is already in progress")
+    fun startSyncCalibration(askedBy: String? = null) {
+        if (calHost.isRunning) {
+            Log.w(TAG_CAL, "calibrate ignored: a run is already in progress")
             return
         }
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
@@ -478,31 +458,25 @@ class PlaybackService : Service() {
         ) {
             return calHost.refuse("microphone permission not granted")
         }
-        // WHICH ROLE THIS DEVICE IS IN is the app's knowledge, so the check stays here even though
-        // the run itself has moved to the library. A broadcaster mirrors its FIFO buffers; a client
-        // starts a silent second snapclient; anything else has no reference PCM and cannot measure.
-        if (pcmSink == null) {
-            val st = _state.value
-            if (st.broadcastMode != BroadcastMode.SNAPCLIENT) {
-                return calHost.refuse(
-                    "neither broadcasting nor connected as a client — nothing to calibrate",
-                )
-            }
-            if (snapclient == null || st.snapclientHost.isEmpty()) return calHost.refuse("snapclient not running")
-        }
-        val probes = if (!music && pcmSink != null) snapserver?.probes else null
-        if (probes == null) Log.i("SyncCalibrator", "calibrate: the music run")
+        val probes = snapserver?.probes?.takeIf { pcmSink != null }
+            ?: return calHost.refuse("this phone does not broadcast: its broadcaster runs the calibration")
         calHost.start(scope, probes, askedBy)
+    }
+
+    /** The rig's `--es dbg calibrate`: what the calibrate button does in this phone's role, the
+     *  run on the phone that broadcasts and the request on a phone that listens. */
+    fun calibrateAsButton() {
+        if (_state.value.broadcastMode == BroadcastMode.SNAPCLIENT) askToCalibrate() else startSyncCalibration()
     }
 
     /** Forgets what the ultrasound runs learned and sets every connected speaker's latency to 0.
      *  Only while this phone broadcasts; says what it did in a toast, also when it refused. */
     fun startFreshCalibration() {
         val text = when {
-            calibrationBusy() -> "A calibration is running: start fresh after it"
+            calHost.isRunning -> "A calibration is running: start fresh after it"
             calHost.startFresh(scope, broadcasting = pcmSink != null && snapserver != null) ->
                 "Every speaker forgotten and at latency 0. Calibrate to align them again"
-            else -> (calHost.state.value as? tech.capullo.audio.calibration.SyncCalibrator.State.Failed)?.reason
+            else -> (calHost.state.value as? tech.capullo.audio.calibration.CalibrationState.Failed)?.reason
                 ?: "Start fresh did not run"
         }
         Handler(Looper.getMainLooper()).post { Toast.makeText(this, text, Toast.LENGTH_LONG).show() }
@@ -529,471 +503,22 @@ class PlaybackService : Service() {
             val who = client.config.name.replace(Regex("\\s*\\[[LRS]\\]$"), "").trim().ifBlank { client.host.name }
             val refused = when {
                 _state.value.isStreamLocked -> "the stream is locked"
-                calibrationBusy() -> "a calibration is already running"
+                calHost.isRunning -> "a calibration is already running"
                 checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
                     android.content.pm.PackageManager.PERMISSION_GRANTED -> "it has no microphone permission"
                 else -> null
             }
-            Log.i("SyncCalibrator", "calibration asked by $who ($id): ${refused ?: "it runs"}")
+            Log.i(TAG_CAL, "calibration asked by $who ($id): ${refused ?: "it runs"}")
             if (refused == null) startSyncCalibration(askedBy = who)
             calAnswer = id to refused
             publishCalOffer(calHost.state.value)
         }
     }
 
-    private fun publishCalOffer(state: tech.capullo.audio.calibration.SyncCalibrator.State) {
+    private fun publishCalOffer(state: tech.capullo.audio.calibration.CalibrationState) {
         val answer = calAnswer
         calOffer = tech.capullo.audio.calibration.CalibrationOffer(state, answer?.first, answer?.second).toJson()
         publishNowPlaying()
-    }
-
-    /** True while a calibration OR a diagnostic is recording. */
-    private fun calibrationBusy() = calibrationJob?.isActive == true || calHost.isRunning
-
-    /**
-     * Debug rig tool (non-mutating): one mic capture, correlate against the live broadcast
-     * reference, and log every peak's lag/z plus the capture's overall level in dBFS. No
-     * SetLatency/SetVolume — so a volume sweep can read z-vs-volume AND level-vs-volume without
-     * perturbing sync. Intended use: mute all but one distant speaker, set its volume to each
-     * step, fire this, read the one `micz:` logcat line. Answers the kill-test (does boosting
-     * a quiet speaker move its z across the z=9 attribution floor) and the leveling question
-     * (does level-at-mic respond predictably to SetVolume).
-     */
-
-    /**
-     * Arm a reference PCM source for [ring] and return the disarm action, or null when this device
-     * has no way to obtain one.
-     *
-     * The two sources are the two roles: a BROADCASTER mirrors the buffers already going into the
-     * snapserver FIFO, a CLIENT starts a silent second snapclient (`--player file:`) because its
-     * own snapclient hands PCM straight to oboe with nothing to tap. Both end up feeding the same
-     * ring, which is why every caller can be indifferent to which one it got.
-     *
-     * Extracted because the three diagnostics (micz, pcmdump, levelsweep) each opened with
-     * `fifoSink ?: return`, which is the question "am I the broadcaster?" wearing the clothes of
-     * "can I measure?". They kept answering no on a client long after the calibration itself had
-     * stopped caring, so a client could run the feature but not the tools used to debug it.
-     */
-    private fun armReference(
-        ring: tech.capullo.audio.calibration.ReferencePcmRing,
-        tag: String,
-    ): (() -> Unit)? {
-        pcmSink?.let { sink ->
-            calibrationTap = ring
-            sink.pcmTap = ring
-            return {
-                sink.pcmTap = null
-                calibrationTap = null
-            }
-        }
-        val st = _state.value
-        val client = snapclient
-        if (st.broadcastMode != BroadcastMode.SNAPCLIENT || client == null) {
-            Log.w(
-                "SyncCalibrator",
-                "$tag: no reference source — neither broadcasting nor connected as a client",
-            )
-            return null
-        }
-        calibrationTap = ring
-        client.setPcmTap(ring)
-        return {
-            client.setPcmTap(null)
-            calibrationTap = null
-        }
-    }
-
-    fun measureOnce() {
-        if (calibrationJob?.isActive == true) return
-        calibrationJob = scope.launch {
-            val ring = tech.capullo.audio.calibration.ReferencePcmRing()
-            val mic = tech.capullo.audio.calibration.MicCapture(this@PlaybackService)
-            val disarm = armReference(ring, "micz") ?: return@launch
-            audioFocus.suppressLosses = true
-            try {
-                delay(16_000L) // prime the ring past one full capture before measuring
-                val cap = mic.record(12_000) ?: run {
-                    Log.w("SyncCalibrator", "micz: capture failed")
-                    return@launch
-                }
-                val snap = ring.snapshot()
-                val peaks = tech.capullo.audio.calibration.DelayMeasurement
-                    .estimateSpeakerDelays(snap, cap, 16)
-                fun rmsDb(x: FloatArray): Double {
-                    var s = 0.0
-                    for (v in x) s += v.toDouble() * v
-                    return 20.0 * kotlin.math.log10(kotlin.math.sqrt(s / x.size.coerceAtLeast(1)) + 1e-12)
-                }
-                // The REFERENCE level as well as the mic's. A volume sweep compares captures taken
-                // minutes apart, and the program material moves the mic RMS by more than the gain
-                // step does — a quiet passage is indistinguishable from an attenuated speaker.
-                // mic−ref divides the program out, and it is the only one of the three figures that
-                // can legitimately be compared across captures.
-                val micDb = rmsDb(cap.pcm)
-                val refDb = rmsDb(snap.pcm)
-                Log.i(
-                    "SyncCalibrator",
-                    "micz: mic=%.1f ref=%.1f mic-ref=%.1f dBFS  peaks=".format(micDb, refDb, micDb - refDb) +
-                        peaks.joinToString { "%.1fms(z=%.1f)".format(it.lagMs, it.z) },
-                )
-            } finally {
-                disarm()
-                audioFocus.suppressLosses = false
-            }
-        }
-    }
-
-    /**
-     * Debug rig tool: dump one capture's PCM to disk so estimator questions stop costing rig time.
-     *
-     * Writes the two DECIMATED arrays the correlation actually consumes — `refD` (broadcast
-     * reference) and `micD` (microphone) — as raw little-endian float32, plus a sidecar text file
-     * with the sample rate and the `pre` offset needed to turn a correlation index into a delay.
-     *
-     * Decimated and windowed rather than raw, deliberately. The alternative is dumping the full
-     * 30 s ring and re-implementing `DelayMeasurement`'s alignment offline, which risks answering a
-     * subtly different question than the one the calibrator asks — precisely the failure mode this
-     * whole effort has been unwinding. These are the exact arrays the estimator sees.
-     *
-     * The question it exists to answer first: the deconvolution assumes the room is LINEAR and
-     * TIME-INVARIANT across the full 12 s capture, and nothing has ever checked that. Deconvolve four
-     * 3 s sub-blocks separately and see whether the arrival's lag or amplitude moves. Plain
-     * correlation degrades gracefully when time-invariance breaks; deconvolution does not, and the
-     * OnePlus sink is already known to wander 25-40 ms BETWEEN captures.
-     *
-     * [probe] optionally offsets one client's latency first, so the dump can capture the SEPARATED
-     * geometry the balance actually harvests from rather than the overlapped baseline.
-     *
-     * [settleMs] is the pause between commanding that offset and recording — the same quantity
-     * SyncCalibrator spends as SETTLE_MS, exposed here so it can be MEASURED instead of assumed.
-     * A dump costs ~40 s against a calibration's ~7 min, and the commanded offset (SWEEP_PROBE_MS)
-     * is ground truth: recover it and the settle was long enough. Debug-only path; the default is
-     * the production value.
-     *
-     * [captureMs] shortens the recording for the same reason. At the production 12 s, the ~1.15 s
-     * of audio still in flight when a latency is written is only ~10 % of the window, so the
-     * correlation averages it away and the measurement cannot tell a settle of 0 from one of 7000
-     * — which is exactly what the first run of this experiment found. Shrink the window and the
-     * contamination dominates instead: at 2 s it is more than half, so a too-short settle has to
-     * move the peak. That is what makes the instrument able to discriminate at all.
-     */
-    fun dumpCapturePcm(
-        targetName: String?,
-        probe: Boolean,
-        settleMs: Long = 7_000L,
-        captureMs: Int = 12_000,
-    ) {
-        if (calibrationJob?.isActive == true) return
-        val control = snapcastControl
-        val connected = _state.value.snapcastGroups.flatMap { it.clients }.filter { it.connected }
-        val localId = snapclient?.storedHostId.orEmpty()
-        val target = connected.firstOrNull { targetName != null && it.config.name == targetName }
-            ?: connected.firstOrNull { !it.isLocal(localId) }
-        calibrationJob = scope.launch {
-            val ring = tech.capullo.audio.calibration.ReferencePcmRing()
-            val mic = tech.capullo.audio.calibration.MicCapture(this@PlaybackService)
-            val baseLatency = target?.config?.latency ?: 0
-            val probing = probe && target != null && control != null
-            val disarm = armReference(ring, "pcmdump") ?: return@launch
-            audioFocus.suppressLosses = true
-            try {
-                delay(16_000L) // prime the ring past one full capture
-                if (probing) {
-                    // Journalled for the same reason levelsweep journals: SetLatency is
-                    // server-persisted, so a process kill here would strand the client de-synced.
-                    if (!calibrationJournal.save(
-                            mapOf(
-                                target!!.id to tech.capullo.audio.calibration.ClientSnapshot(
-                                    baseLatency,
-                                    target.config.volume.percent,
-                                    target.config.volume.muted,
-                                ),
-                            ),
-                        )
-                    ) {
-                        Log.w(TAG_CAL, "pcmdump: could not journal — dumping unprobed to stay recoverable")
-                    } else {
-                        control!!.sendSetLatency(target.id, baseLatency - SWEEP_PROBE_MS)
-                        Log.i(TAG_CAL, "pcmdump: settle ${settleMs}ms after probing $SWEEP_PROBE_MS ms")
-                        delay(settleMs)
-                    }
-                }
-                val cap = mic.record(captureMs)
-                    ?: run {
-                        Log.w(TAG_CAL, "pcmdump: capture failed")
-                        return@launch
-                    }
-                val snap = ring.snapshot()
-                val p = tech.capullo.audio.calibration.DelayMeasurement.prepare(snap, cap)
-                    ?: run {
-                        Log.w(TAG_CAL, "pcmdump: ring did not cover the capture")
-                        return@launch
-                    }
-
-                val dir = getExternalFilesDir(null)
-                    ?: run {
-                        Log.w(TAG_CAL, "pcmdump: no external files dir")
-                        return@launch
-                    }
-                val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
-                    .format(java.util.Date())
-                fun writeFloats(name: String, data: FloatArray): java.io.File {
-                    val f = java.io.File(dir, name)
-                    val bb = java.nio.ByteBuffer.allocate(data.size * 4)
-                        .order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                    for (v in data) bb.putFloat(v)
-                    f.writeBytes(bb.array())
-                    return f
-                }
-                val refF = writeFloats("pcm-$stamp-ref.f32", p.refD)
-                val micF = writeFloats("pcm-$stamp-mic.f32", p.micD)
-                val meta = java.io.File(dir, "pcm-$stamp-meta.txt")
-                meta.writeText(
-                    buildString {
-                        appendLine("fs=${p.fs}")
-                        appendLine("pre=${p.pre}")
-                        appendLine("refSamples=${p.refD.size}")
-                        appendLine("micSamples=${p.micD.size}")
-                        appendLine("format=float32-le-mono")
-                        // delay(ms) of correlation index j = (j - pre) * 1000 / fs
-                        appendLine("lagFormula=(index-pre)*1000/fs")
-                        appendLine("probed=$probing")
-                        appendLine("probeMs=${if (probing) SWEEP_PROBE_MS else 0}")
-                        appendLine("settleMs=${if (probing) settleMs else 0}")
-                        appendLine("captureMs=$captureMs")
-                        appendLine("probeTarget=${if (probing) target?.config?.name else ""}")
-                        appendLine(
-                            "gains=" + connected.joinToString(",") {
-                                "${it.config.name}=${it.config.volume.percent}${if (it.config.volume.muted) ":MUTED" else ""}"
-                            },
-                        )
-                        appendLine("track=${_state.value.icyTitle.ifEmpty { _state.value.snapcastTrackName }}")
-                    },
-                )
-                Log.i(
-                    TAG_CAL,
-                    "pcmdump: wrote ${refF.name} (${refF.length()}B) ${micF.name} (${micF.length()}B) " +
-                        "${meta.name} in ${dir.absolutePath}",
-                )
-            } finally {
-                if (probing && control != null && target != null) {
-                    withContext(NonCancellable) {
-                        control.sendSetLatency(target.id, baseLatency)
-                        control.sendGetStatus()
-                        calibrationJournal.clear()
-                    }
-                }
-                disarm()
-                audioFocus.suppressLosses = false
-            }
-        }
-    }
-
-    /** True when the last run balanced volumes and they can still be put back. */
-    fun canUndoBalancedVolumes(): Boolean = calHost.canUndoBalance()
-
-    /**
-     * Put the pre-balance volumes back. Cheap to offer and cheap to get wrong, which is the point:
-     * the balance writes server-persisted volumes off an estimator that is bounded rather than proven,
-     * so the cost of a bad correction has to be one action rather than re-levelling the room by hand.
-     */
-    fun undoBalancedVolumes() {
-        scope.launch {
-            val restored = calHost.undoBalance()
-            if (restored.isEmpty()) {
-                Log.i(TAG_CAL, "undo: nothing to undo")
-            } else {
-                snapcastControl?.sendGetStatus() // refresh the volumes shown in the UI
-                Log.i(TAG_CAL, "undo: restored ${restored.size} client(s)")
-            }
-        }
-    }
-
-    /**
-     * Debug rig tool: the GO/NO-GO measurement for the mic-referenced volume balance.
-     *
-     * Answers one question and nothing else — **does the reported level ratio track a commanded gain
-     * change?** Every rig number so far was taken at EQUAL gains, where an asymmetric reading is the
-     * CORRECT answer (the mic sits beside one speaker and across the room from the other), so there
-     * has never been any sensitivity data at all and "not achievable" was never supportable. Run this
-     * at 0/−6/−12 dB on one client: if the ratio moves by the commanded amount within 3 dB the
-     * estimator works and the remaining problem is labelling; if it does not, the feature dies here
-     * with evidence behind it.
-     *
-     * Three deliberate design choices, each avoiding a way the previous attempts fooled themselves:
-     *
-     *  - **It DUMPS, it does not DECIDE.** Every peak of both captures is logged with its lag, its z
-     *    and its un-whitened level. Nothing goes through [tech.capullo.audio.calibration.PeakAttribution],
-     *    because attribution is the prime suspect — routing the diagnostic through the component under
-     *    suspicion is exactly the mistake that let three fixes be declared on evidence that could not
-     *    see the next defect down. Labelling happens offline, by hand, against the sweep itself: the
-     *    arrival whose level tracks the command IS the client whose gain was changed.
-     *  - **It probes.** The level estimator needs ~30 ms of arrival separation, and in a baseline
-     *    capture two speakers can sit a millisecond apart. One client's latency is offset by
-     *    [SWEEP_PROBE_MS] to force the separation, then restored in a finally.
-     *  - **It writes no volumes.** The experimenter sets the gains; the tool never moves them. That
-     *    keeps the commanded value the ground truth instead of something the run also edits.
-     */
-    fun measureLevelSweep(targetName: String?) {
-        if (calibrationJob?.isActive == true) return
-        val control = snapcastControl ?: run {
-            Log.w(TAG_CAL, "levelsweep: no server control")
-            return
-        }
-        val connected = _state.value.snapcastGroups.flatMap { it.clients }.filter { it.connected }
-        // Probe the REMOTE client by default: the reference is this device's own snapclient, sitting
-        // beside the mic, and it is the one whose latency must stay put.
-        val localId = snapclient?.storedHostId.orEmpty()
-        val target = connected.firstOrNull { targetName != null && it.config.name == targetName }
-            ?: connected.firstOrNull { !it.isLocal(localId) }
-            ?: run {
-                Log.w(TAG_CAL, "levelsweep: no target client")
-                return
-            }
-        if (connected.size < 2) {
-            Log.w(TAG_CAL, "levelsweep: need 2 connected clients, got ${connected.size}")
-            return
-        }
-        calibrationJob = scope.launch {
-            val ring = tech.capullo.audio.calibration.ReferencePcmRing()
-            val mic = tech.capullo.audio.calibration.MicCapture(this@PlaybackService)
-            val baseLatency = target.config.latency
-            val disarm = armReference(ring, "levelsweep") ?: return@launch
-            audioFocus.suppressLosses = true
-            // Log the commanded gains FIRST. This line is the ground truth the whole measurement is
-            // scored against, and reading it out of the run rather than trusting the operator's notes
-            // is what makes the result auditable afterwards.
-            Log.i(
-                TAG_CAL,
-                "levelsweep: gains " + connected.joinToString {
-                    "${it.config.name}=${it.config.volume.percent}%${if (it.config.volume.muted) " MUTED" else ""}"
-                } + " | probing ${target.config.name} by ${SWEEP_PROBE_MS}ms",
-            )
-            try {
-                delay(16_000L) // prime the ring past one full capture
-                // Window the level grid is dumped over, fixed from the BASELINE's strongest arrival
-                // and then reused for the probed capture so the two are directly comparable.
-                var gridStartMs = -1.0
-                suspend fun dump(tag: String) {
-                    // ORDER MATTERS AND IS NOT COSMETIC: record FIRST, snapshot the ring SECOND.
-                    // DelayMeasurement aligns the two by `ring.lastSampleNanos − mic.firstSampleNanos`,
-                    // so a ring snapshot taken BEFORE the capture is one whose newest sample predates
-                    // the mic's first — the search window then lands on audio that played before the
-                    // capture and every peak is noise. Kotlin evaluates arguments left to right, so
-                    // writing measure(ring.snapshot(), mic.record(...)) silently does exactly that.
-                    val cap = mic.record(12_000)
-                        ?: run {
-                            Log.w(TAG_CAL, "levelsweep: $tag capture failed")
-                            return
-                        }
-                    val snap = ring.snapshot()
-                    val m = tech.capullo.audio.calibration.DelayMeasurement.measure(snap, cap, 6)
-                        ?: run {
-                            Log.w(TAG_CAL, "levelsweep: $tag ring did not cover the capture")
-                            return
-                        }
-                    fun rmsDb(x: FloatArray): Double {
-                        var s = 0.0
-                        for (v in x) s += v.toDouble() * v
-                        return 20.0 * kotlin.math.log10(kotlin.math.sqrt(s / x.size.coerceAtLeast(1)) + 1e-12)
-                    }
-                    // BOTH RMS figures, because the mic's alone is not a level. Program material
-                    // changes the mic RMS by more than the gain step being measured does — a quiet
-                    // passage looks exactly like an attenuated speaker — so mic dBFS on its own cannot
-                    // be swept across captures minutes apart. The difference mic−ref divides the
-                    // program out and is the figure to compare between steps.
-                    val micDb = rmsDb(cap.pcm)
-                    val refDb = rmsDb(snap.pcm)
-                    Log.i(
-                        TAG_CAL,
-                        "levelsweep $tag: mic=%.1f ref=%.1f mic-ref=%.1f dBFS | ".format(
-                            micDb,
-                            refDb,
-                            micDb - refDb,
-                        ) + m.peaks.joinToString {
-                            "%.1fms(z=%.1f,lvl=%.3e)".format(it.lagMs, it.z, m.levelAt(it.lagMs))
-                        },
-                    )
-                    // A LEVEL GRID OVER A FIXED WINDOW, and this is the part that makes the sweep
-                    // work at all. Reading levels only at the PHAT peak lags above would silently
-                    // restrict the measurement to whatever was loud enough to make the top-N peak
-                    // list — and the quiet speaker, the one whose level is most in question, is
-                    // exactly what drops out of that list. Its level would then simply be absent from
-                    // the very experiment meant to measure it.
-                    //
-                    // The window is anchored to the baseline's strongest arrival and reused
-                    // unchanged for the probed capture, so a level at a given grid offset means the
-                    // same thing in both. It spans the probe offset plus margin on each side, which
-                    // covers both arrivals wherever the probe moved them and the OnePlus sink's
-                    // 25-40ms wander.
-                    if (gridStartMs < 0) {
-                        gridStartMs = ((m.peaks.firstOrNull()?.lagMs ?: 1250.0) - GRID_MARGIN_MS)
-                            .coerceAtLeast(0.0)
-                    }
-                    val steps = ((SWEEP_PROBE_MS + 2 * GRID_MARGIN_MS) / GRID_STEP_MS).toInt()
-                    val sb = StringBuilder(
-                        "levelsweep $tag grid: start=%.1fms step=%.1fms n=$steps |".format(
-                            gridStartMs,
-                            GRID_STEP_MS,
-                        ),
-                    )
-                    for (i in 0 until steps) {
-                        sb.append(" %.2e".format(m.levelAt(gridStartMs + i * GRID_STEP_MS)))
-                    }
-                    Log.i(TAG_CAL, sb.toString())
-                }
-                // Baseline first: it is what identifies which arrival MOVED, and its own peak list is
-                // the cross-check that the probed capture's extra arrival is the probe and not a
-                // music self-similarity ghost.
-                dump("baseline")
-                // JOURNAL BEFORE THE WRITE. SetLatency is server-persisted, so if ColorOS kills the
-                // app during the probe window (it does exactly this when our own mic opens) the
-                // client is stranded at latency−180ms permanently, with no record of the original.
-                // The finally below cannot run in that case; the journal is what makes it recoverable
-                // on the next start. A diagnostic that can leave the room audibly de-synced forever
-                // is not non-mutating in any useful sense.
-                if (!calibrationJournal.save(
-                        mapOf(
-                            target.id to tech.capullo.audio.calibration.ClientSnapshot(
-                                latencyMs = baseLatency,
-                                volumePercent = target.config.volume.percent,
-                                volumeMuted = target.config.volume.muted,
-                            ),
-                        ),
-                    )
-                ) {
-                    Log.w(TAG_CAL, "levelsweep: could not journal — skipping the probe to stay recoverable")
-                    return@launch
-                }
-                val want = baseLatency - SWEEP_PROBE_MS
-                control.sendSetLatency(target.id, want)
-                control.sendGetStatus()
-                delay(7_000L) // settle: the sink has to take the latency, and the status reply to land
-                // READ THE PROBE BACK. At 380 ms this asks for a large negative latency (-479 ms on a
-                // client already at -99), and a snapclient that clamped it would hand back a capture
-                // whose arrivals never separated — which looks exactly like a measurement failure
-                // unless the value that actually landed is logged beside the one requested.
-                val got = _state.value.snapcastGroups.flatMap { it.clients }
-                    .firstOrNull { it.id == target.id }?.config?.latency
-                if (got != want) {
-                    Log.w(TAG_CAL, "levelsweep: probe requested ${want}ms but read back ${got}ms — CLAMPED")
-                } else {
-                    Log.i(TAG_CAL, "levelsweep: probe ${want}ms confirmed")
-                }
-                dump("probed")
-            } finally {
-                // Restore unconditionally, with a read-back attempt: a stranded probe offset is an
-                // audible de-sync that outlives the diagnostic.
-                withContext(NonCancellable) {
-                    control.sendSetLatency(target.id, baseLatency)
-                    control.sendGetStatus()
-                    calibrationJournal.clear()
-                }
-                disarm()
-                audioFocus.suppressLosses = false
-                Log.i(TAG_CAL, "levelsweep: done, ${target.config.name} latency restored to ${baseLatency}ms")
-            }
-        }
     }
 
     fun updateCustomServerName(name: String) {
@@ -1322,49 +847,8 @@ class PlaybackService : Service() {
         // Removed SNAPCLIENT_RETRY_MIN_MS/MAX_MS: in-process Snapclient reconnects natively in Boost.Asio.
 
         /** Calibration logs go under the LIBRARY's tag, not this service's, so one
-         *  `logcat -s SyncCalibrator` shows a run and its diagnostics together. */
-        private const val TAG_CAL = "SyncCalibrator"
-
-        /** Arrival separation forced by the level sweep.
-         *
-         *  The level estimator needs about 30 ms to be accurate (a true 0.25 ratio reads 0.42 at
-         *  10 ms, 0.26 from 30 ms), and in a baseline capture two speakers can sit a millisecond
-         *  apart. That requirement is what set the old value of 180 ms, and it is not the binding
-         *  constraint.
-         *
-         *  THE BINDING CONSTRAINT IS THE LOUDER SPEAKER'S REVERBERANT TAIL. Separation in time does
-         *  not separate a quiet speaker's direct sound from a loud speaker's tail arriving at the
-         *  same lag. Measured on this rig at 180 ms of probe (250-290 ms of arrival separation), the
-         *  tail is 60-75% of the quiet arrival's own peak — only 2.5-4.4 dB below it — so the level
-         *  read there is mostly the other speaker, and the two-speaker sweeps did not track a
-         *  commanded gain at all (FINDINGS 15-19).
-         *
-         *  The tail decays 5.4 dB per 100 ms, measured by fitting the region between the arrivals
-         *  across 11 captures (9 of 11 in 4.0-6.7). 380 ms buys 10.9 dB over the old value and should
-         *  put the quiet arrival 13-15 dB above the tail instead of 2.5-4.4.
-         *
-         *  Costs to keep in view. The grid widens with it automatically ([GRID_MARGIN_MS] on each
-         *  side of the probe span), so nothing else needs changing. But the probe is written as
-         *  `latency - probe`, so on a client already at -99 ms this asks for -479 ms, and a
-         *  snapclient that clamps that would look like a measurement failure rather than a write
-         *  failure — the write is read back for exactly this reason. */
-        private const val SWEEP_PROBE_MS = 380
-
-        /** Level-grid resolution. Matches [tech.capullo.audio.calibration.Dsp.levelAt]'s own ±3 ms
-         *  read window, so consecutive grid points overlap slightly and an arrival cannot fall between
-         *  two of them. */
-        private const val GRID_STEP_MS = 5.0
-
-        /** Margin the level grid extends on each side of the probe span.
-         *
-         *  220 ms, sized from the rig rather than guessed. The two natural arrivals sit about 130 ms
-         *  apart (HK Neo ~1200 ms, Guer ~1330 ms), so the probe has to push the LATER one further out
-         *  to separate them — probing the earlier one just slides it onto the other. That puts the
-         *  probed arrival near 1510 ms while the grid is anchored 120 ms before the baseline's
-         *  strongest peak at ~1200 ms, and at the old 120 ms margin the window ended at 1500 ms with
-         *  the probed arrival just outside it. The measurement would have missed the very speaker it
-         *  moved. */
-        private const val GRID_MARGIN_MS = 220.0
+         *  `logcat -s Calibration` shows the host's lines and this service's together. */
+        private const val TAG_CAL = "Calibration"
 
         /** How often a boosted client re-checks its lease. Short relative to the lease so the
          *  volume comes back promptly when a calibrating server stops renewing. */
@@ -1914,12 +1398,7 @@ class PlaybackService : Service() {
         intentionalStop = false
         // Open the FIFO write end (O_RDWR) BEFORE anything else - parity with
         // VLC's sout, which held the write end open from sout start onward.
-        val sink = SnapcastPcmSink({ snapserver }).also {
-            pcmSink = it
-            // A calibration may be mid-run across an engine restart: the fresh sink must
-            // inherit the armed reference tap or the measurement ring silently starves.
-            it.pcmTap = calibrationTap
-        }
+        val sink = SnapcastPcmSink({ snapserver }).also { pcmSink = it }
 
         val http = OkHttpDataSource.Factory(playerHttp).setUserAgent("QuantumCast")
         // Constant-bitrate seeking is for recordings only: they are raw MP3/ADTS with no seek index,
@@ -2919,9 +2398,6 @@ class PlaybackService : Service() {
         val sc = Snapclient(this).also { snapclient = it }
         // One step from the previous client's state to this one's, with no "no client" between.
         _state.update { it.copy(snapclientState = sc.connectionState.value, focusLost = false) }
-        if (_state.value.broadcastMode == BroadcastMode.SNAPCLIENT) {
-            calibrationTap?.let { sc.setPcmTap(it) }
-        }
         snapclientStateJob = scope.launch {
             // Only while [sc] is the client: a value that arrives during a stop must not put a
             // state back after stopLocalSnapclient has cleared it.

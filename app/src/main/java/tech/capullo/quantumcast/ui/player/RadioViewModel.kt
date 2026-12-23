@@ -250,8 +250,8 @@ class RadioViewModel @Inject constructor(
     private var calibrationJob: Job? = null
 
     // Mirrors PlaybackService.calibrationState for the Settings UI.
-    var calibrationState by mutableStateOf<tech.capullo.audio.calibration.SyncCalibrator.State>(
-        tech.capullo.audio.calibration.SyncCalibrator.State.Idle,
+    var calibrationState by mutableStateOf<tech.capullo.audio.calibration.CalibrationState>(
+        tech.capullo.audio.calibration.CalibrationState.Idle,
     )
         private set
 
@@ -260,12 +260,17 @@ class RadioViewModel @Inject constructor(
     var calibrationOffered by mutableStateOf(false)
         private set
 
-    fun startSyncCalibration(music: Boolean = false) {
-        playbackService?.startSyncCalibration(music) ?: run {
-            calibrationState = tech.capullo.audio.calibration.SyncCalibrator.State.Failed(
+    fun startSyncCalibration() {
+        playbackService?.startSyncCalibration() ?: run {
+            calibrationState = tech.capullo.audio.calibration.CalibrationState.Failed(
                 "playback service not bound",
             )
         }
+    }
+
+    /** The rig's `--es dbg calibrate`: what the calibrate button does in this phone's role. */
+    fun calibrateAsButton() {
+        playbackService?.calibrateAsButton()
     }
 
     /** Forget what the calibrations learned and set every speaker's latency to 0. */
@@ -283,26 +288,6 @@ class RadioViewModel @Inject constructor(
     fun allowMicOffScreen() {
         playbackService?.allowMicOffScreen()
     }
-
-    /** Debug rig tool: one non-mutating mic measurement, logs peak z + level (dBFS). */
-    fun measureOnce() = playbackService?.measureOnce()
-
-    /** GO/NO-GO sensitivity sweep for the volume balance: probes one client apart and dumps every
-     *  arrival's lag/z/level for offline analysis. Writes no volumes — the operator sets the gains. */
-    fun measureLevelSweep(target: String?) = playbackService?.measureLevelSweep(target)
-
-    /** Dump one capture's decimated reference+mic PCM to external files, for offline estimator work. */
-    fun dumpCapturePcm(
-        target: String?,
-        probe: Boolean,
-        settleMs: Long = 7_000L,
-        captureMs: Int = 12_000,
-    ) = playbackService?.dumpCapturePcm(target, probe, settleMs, captureMs)
-
-    /** Revert the volumes the last calibration balance overwrote. */
-    fun undoBalancedVolumes() = playbackService?.undoBalancedVolumes()
-
-    fun canUndoBalancedVolumes(): Boolean = playbackService?.canUndoBalancedVolumes() == true
 
     /** The activity is being built again for a new configuration; nobody opened the app then. */
     var restartingForConfiguration = false
