@@ -64,11 +64,11 @@ data class AppSettings(
     // being much louder/quieter than another. Default on; most streams are already loudness-
     // normalized upstream by their own encoder, but this corrects the cases that aren't.
     val normalizationEnabled: Boolean = true,
-    // This device's own snapclient spatial role - persisted so a set-once L/R + latency + volume
-    // arrangement survives a restart ("power on and it's working"). Defaults = today's behaviour.
+    // This device's own snapclient spatial role - persisted so a set-once L/R + volume arrangement
+    // survives a restart ("power on and it's working"). Defaults = today's behaviour. The latency
+    // is the broadcaster's server's to keep, per client.
     val snapclientChannel: String = "stereo",
     val snapclientVolume: Int = 100,
-    val snapclientLatency: Int = 0,
     // Snapserver base port: 0 = random base (default). >0 pins the trio to
     // base/base+1/base+2 so the server address survives broadcast restarts.
     val snapserverFixedPort: Int = 0,
@@ -130,7 +130,6 @@ class SettingsRepository(
         val NORMALIZATION_ENABLED = booleanPreferencesKey("normalization_enabled")
         val SNAPCLIENT_CHANNEL = stringPreferencesKey("snapclient_channel")
         val SNAPCLIENT_VOLUME = intPreferencesKey("snapclient_volume")
-        val SNAPCLIENT_LATENCY = intPreferencesKey("snapclient_latency")
         val SNAPSERVER_FIXED_PORT = intPreferencesKey("snapserver_fixed_port")
     }
 
@@ -167,7 +166,6 @@ class SettingsRepository(
                 normalizationEnabled = prefs[Keys.NORMALIZATION_ENABLED] ?: true,
                 snapclientChannel = prefs[Keys.SNAPCLIENT_CHANNEL] ?: "stereo",
                 snapclientVolume = prefs[Keys.SNAPCLIENT_VOLUME] ?: 100,
-                snapclientLatency = prefs[Keys.SNAPCLIENT_LATENCY] ?: 0,
                 snapserverFixedPort = prefs[Keys.SNAPSERVER_FIXED_PORT] ?: 0,
                 resetNotice = prefs[RESET_NOTICE] ?: false,
             )
@@ -211,7 +209,6 @@ class SettingsRepository(
     suspend fun setNormalizationEnabled(v: Boolean) = update { it[Keys.NORMALIZATION_ENABLED] = v }
     suspend fun setSnapclientChannel(v: String) = update { it[Keys.SNAPCLIENT_CHANNEL] = v }
     suspend fun setSnapclientVolume(v: Int) = update { it[Keys.SNAPCLIENT_VOLUME] = v.coerceIn(0, 100) }
-    suspend fun setSnapclientLatency(v: Int) = update { it[Keys.SNAPCLIENT_LATENCY] = v }
 
     /** 0 = random base; otherwise the base port (clamped to a safe range). */
     suspend fun setSnapserverFixedPort(v: Int) = update {

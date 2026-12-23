@@ -57,7 +57,7 @@ class SettingsRepositoryTest {
             it.setCustomServerName("Kitchen")
             it.setAutoEntangleOnLaunch(true)
             it.setSnapclientChannel("left")
-            it.setSnapclientLatency(120)
+            it.setSnapclientVolume(60)
             it.setSnapserverFixedPort(41000)
             it.setThemeMode(ThemeMode.DARK)
         }
@@ -70,7 +70,7 @@ class SettingsRepositoryTest {
                 customServerName = "Kitchen",
                 autoEntangleOnLaunch = true,
                 snapclientChannel = "left",
-                snapclientLatency = 120,
+                snapclientVolume = 60,
                 snapserverFixedPort = 41000,
                 themeMode = ThemeMode.DARK,
             ),

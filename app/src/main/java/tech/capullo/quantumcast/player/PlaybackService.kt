@@ -588,16 +588,14 @@ class PlaybackService : Service() {
     private var snapcastControlJob: Job? = null
     private var localChannelTagSet = false
 
-    // Own snapclient vol/latency restore + persist (spatial-role memory). Restore applies the saved
-    // values on connect and is only marked done once the server reflects them, so the default 100/0
-    // during the restore window can't be persisted over the saved value (restore-before-observe).
+    // Own snapclient volume: put back on connect, saved on every later change. savedVol is both the
+    // value to put back and the last one saved. Saving waits until the server shows the value put
+    // back, so the server's value at connect cannot be saved over it. The latency is not this
+    // phone's to keep: the broadcaster's server remembers it per client, and a calibration there
+    // writes it.
     @Volatile private var savedVol = 100
-
-    @Volatile private var savedLat = 0
-    private var volLatRestored = false
-    private var volLatApplied = false
-    private var lastPersistedVol = -1
-    private var lastPersistedLat = Int.MIN_VALUE
+    private var volumeRestored = false
+    private var volumeApplied = false
 
     var onSkipNextRequested: (() -> Unit)? = null
     var onSkipPrevRequested: (() -> Unit)? = null
@@ -887,7 +885,6 @@ class PlaybackService : Service() {
         val saved = settingsRepository.settings.value
         customServerName = saved.customServerName.trim()
         savedVol = saved.snapclientVolume
-        savedLat = saved.snapclientLatency
         balanceProcessor.balance = saved.balance
         agcProcessor.enabled = saved.normalizationEnabled
         snapserverFixedPort = saved.snapserverFixedPort
@@ -913,23 +910,20 @@ class PlaybackService : Service() {
                 if (requested && broadcasting) tunnelManager.start(httpPort) else tunnelManager.stop()
             }
         }
-        // Persist own client's volume/latency on ANY change (slider, knob, remote controller).
-        // GetStatus-only observation missed incremental ClientOnVolumeChanged updates, so this
-        // watches state directly. Gated by volLatRestored so the connect-time default can't be
-        // persisted over the saved values.
+        // Save own client's volume on ANY change (slider, knob, remote controller). GetStatus-only
+        // observation missed incremental ClientOnVolumeChanged updates, so this watches state
+        // directly. Gated by volumeRestored so the server's value at connect can't be saved over
+        // the one to put back.
         scope.launch {
             _state.collect { s ->
-                if (!volLatRestored) return@collect
+                if (!volumeRestored) return@collect
                 val localId = snapclient?.storedHostId?.takeIf { it.isNotEmpty() } ?: return@collect
                 val own = s.snapcastGroups.flatMap { it.clients }
                     .find { it.isLocal(localId) } ?: return@collect
                 val vol = own.config.volume.percent
-                val lat = own.config.latency
-                if (vol != lastPersistedVol || lat != lastPersistedLat) {
-                    lastPersistedVol = vol
-                    lastPersistedLat = lat
+                if (vol != savedVol) {
+                    savedVol = vol
                     settingsRepository.setSnapclientVolume(vol)
-                    settingsRepository.setSnapclientLatency(lat)
                 }
             }
         }
@@ -1210,30 +1204,21 @@ class PlaybackService : Service() {
         }
     }
 
-    // Restore this device's saved volume/latency onto its own snapclient on connect, then persist
-    // any later change. Gated by volLatRestored - set only once the server reflects the saved values
-    // back - so the server's transient default (100/0) during the restore window can't be persisted
-    // over what we saved.
-    private fun restoreOrPersistOwnVolLat(groups: List<tech.capullo.audio.snapcast.Group>) {
+    // Put this device's saved volume on its own snapclient on connect. Done once the server shows
+    // it; from then on the collector in onCreate saves every change.
+    private fun restoreOwnVolume(groups: List<tech.capullo.audio.snapcast.Group>) {
+        if (volumeRestored) return
         val localId = snapclient?.storedHostId?.takeIf { it.isNotEmpty() } ?: return
         val own = groups.flatMap { it.clients }
             .find { it.isLocal(localId) } ?: return
-        val vol = own.config.volume.percent
-        val lat = own.config.latency
-        if (!volLatRestored) {
-            if (vol == savedVol && lat == savedLat) {
-                volLatRestored = true
-                lastPersistedVol = vol
-                lastPersistedLat = lat
-            } else if (!volLatApplied) {
-                volLatApplied = true
-                scope.launch {
-                    snapcastControl?.sendSetVolume(own.id, own.config.volume.muted, savedVol)
-                    snapcastControl?.sendSetLatency(own.id, savedLat)
-                    snapcastControl?.sendGetStatus()
-                }
+        if (own.config.volume.percent == savedVol) {
+            volumeRestored = true
+        } else if (!volumeApplied) {
+            volumeApplied = true
+            scope.launch {
+                snapcastControl?.sendSetVolume(own.id, own.config.volume.muted, savedVol)
+                snapcastControl?.sendGetStatus()
             }
-            return
         }
     }
 
@@ -2089,7 +2074,7 @@ class PlaybackService : Service() {
                         mergeGroupsIfNeeded(groups)
                         maybeSetInitialChannelTag(groups)
                         syncLocalChannelFromName(groups)
-                        restoreOrPersistOwnVolLat(groups)
+                        restoreOwnVolume(groups)
                         if (recoverPending) {
                             recoverPending = false
                             calHost.recoverInterrupted()
@@ -2136,7 +2121,7 @@ class PlaybackService : Service() {
                         mergeGroupsIfNeeded(groups)
                         maybeSetInitialChannelTag(groups)
                         syncLocalChannelFromName(groups)
-                        restoreOrPersistOwnVolLat(groups)
+                        restoreOwnVolume(groups)
                         if (!recoverPending) answerCalibrationRequests(groups)
                     }
                     is tech.capullo.audio.snapcast.StreamOnProperties -> {
@@ -2296,16 +2281,13 @@ class PlaybackService : Service() {
         adjustClientLatency(clientId, 0)
     }
 
-    // Reset forgets this device's saved spatial role so it sticks next launch. Only THIS device's
-    // persistence is cleared - remote devices restore their own saved config on next reconnect.
+    // Reset forgets this device's saved channel and volume so it sticks next launch. Only THIS
+    // device's persistence is cleared - remote devices put their own saved volume back on next
+    // reconnect.
     private suspend fun clearOwnPersistence() {
         savedVol = 100
-        savedLat = 0
-        lastPersistedVol = 100
-        lastPersistedLat = 0
         settingsRepository.setSnapclientChannel("stereo")
         settingsRepository.setSnapclientVolume(100)
-        settingsRepository.setSnapclientLatency(0)
         _state.update { it.copy(snapclientChannel = "stereo") }
     }
 
@@ -2348,8 +2330,8 @@ class PlaybackService : Service() {
         snapserver = null
         _state.update { it.copy(isBroadcasting = false) }
         localChannelTagSet = false
-        volLatRestored = false
-        volLatApplied = false
+        volumeRestored = false
+        volumeApplied = false
     }
 
     // --- Local snapclient lifecycle (the audible part; the shared AudioFocusController's
