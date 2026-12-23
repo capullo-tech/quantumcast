@@ -91,7 +91,6 @@ import tech.capullo.audio.snapcast.firstArtist
 import tech.capullo.audio.snapcast.isLocal
 import tech.capullo.audio.snapcast.isLocalClientId
 import tech.capullo.audio.snapcast.othersListening
-import tech.capullo.audio.snapcast.withoutReferenceTaps
 import tech.capullo.audio.tunnel.TunnelManager
 import tech.capullo.audio.ui.DeviceSilenceText
 import tech.capullo.quantumcast.MainActivity
@@ -2049,10 +2048,7 @@ class PlaybackService : Service() {
             client.notifications.collect { notif ->
                 when (notif) {
                     is tech.capullo.audio.snapcast.ServerGetStatusResponse -> {
-                        // Filtered here rather than at each list: a calibration reference tap is a
-                        // connected client but not a speaker, and every consumer downstream (the
-                        // control sheet, the device count, reset-all) wants it gone.
-                        val groups = notif.result.server.groups.withoutReferenceTaps()
+                        val groups = notif.result.server.groups
                         val hostname = notif.result.server.server.host.name
                         val displayName = if (_state.value.broadcastMode == BroadcastMode.SNAPCLIENT) {
                             val serverHost = notif.result.server.server.host.name
@@ -2101,7 +2097,7 @@ class PlaybackService : Service() {
                             }
                     }
                     is tech.capullo.audio.snapcast.ServerOnUpdate -> {
-                        val groups = notif.params.server.groups.withoutReferenceTaps()
+                        val groups = notif.params.server.groups
                         val displayName = if (_state.value.broadcastMode == BroadcastMode.SNAPCLIENT) {
                             val serverHost = notif.params.server.server.host.name
                             groups.flatMap { it.clients }

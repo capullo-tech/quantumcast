@@ -7,7 +7,7 @@
 # jitpack caches -SNAPSHOT unreliably). Composite build substitutes the sibling locally.
 capulloSourceRadiobrowser = "3608bc9a7ea2be1ba912f465c51592eb3ced2b25"
 # capullo-audio - immutable jitpack commit; the engine + capullo-audio-ui share it.
-capulloAudio = "6dac94ebc6ac9250b765ebd576787fdabc1c5964"
+capulloAudio = "a8cd449fd9a15e254bbeb1c7b4843b3a3558c0de"
 # QC's own single-app deps (used by no other repo).
 media = "1.7.0"
 coil = "2.6.0"
