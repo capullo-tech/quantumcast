@@ -181,40 +181,16 @@ class MainActivity : ComponentActivity() {
             "shuffle" -> vm.startShuffleRotation()
             "skip" -> vm.skipStation()
             "stop" -> vm.stopRotation()
-            // Optional --es url / --es name pin the program material, which materially changes how
-            // sharply the calibration correlates. am start ... --es dbg snaptest --es url <stream>
+            // Optional --es url / --es name pin the program material.
+            // am start ... --es dbg snaptest --es url <stream>
             "snaptest" -> vm.startSnapTest(intent.getStringExtra("url"), intent.getStringExtra("name"))
-            // Rig testing: the ultrasound run, as the calibrate button starts it while this phone
-            // broadcasts, or with `--ez music true` the music run.
-            // am start ... --es dbg calibrate [--ez music true]
-            "calibrate" -> vm.startSyncCalibration(music = intent.getBooleanExtra("music", false))
+            // Rig testing: what the calibrate button does. On the phone that broadcasts, the
+            // ultrasound run; on a listening phone, the request to its broadcaster.
+            // am start ... --es dbg calibrate
+            "calibrate" -> vm.calibrateAsButton()
             // Forget what the calibrations learned, every speaker's latency to 0.
             // am start ... --es dbg startfresh
             "startfresh" -> vm.startFreshCalibration()
-            // Non-mutating single measurement; logs peak z + level (dBFS) for a volume sweep.
-            // am start ... --es dbg micz
-            "micz" -> vm.measureOnce()
-            // GO/NO-GO sensitivity sweep for the volume balance. Probes one client 180ms apart and
-            // dumps every arrival's lag/z/level; writes no volumes, so the commanded gain stays the
-            // ground truth. Optional --es target <client name> picks which client is probed.
-            // am start ... --es dbg levelsweep
-            "levelsweep" -> vm.measureLevelSweep(intent.getStringExtra("target"))
-            // Revert the volumes the last balance wrote. am start ... --es dbg undobalance
-            "undobalance" -> vm.undoBalancedVolumes()
-            // Dump one capture's decimated ref+mic PCM (float32-le) + metadata to
-            // /sdcard/Android/data/<pkg>/files/, so estimator questions can be answered offline
-            // instead of costing a rig session. --ez probe true separates the arrivals first.
-            // am start ... --es dbg pcmdump [--ez probe true] [--es target <client name>]
-            // --ei settle <ms> overrides the post-probe settle, so SETTLE_MS can be measured
-            // from dumps instead of from 7-minute calibrations. --ei capture <ms> shortens the
-            // recording, which is what makes a too-short settle visible: at 12 s the contamination
-            // is ~10 % of the window and averages away.
-            "pcmdump" -> vm.dumpCapturePcm(
-                intent.getStringExtra("target"),
-                intent.getBooleanExtra("probe", true),
-                intent.getIntExtra("settle", 7_000).toLong(),
-                intent.getIntExtra("capture", 12_000),
-            )
             // Ask for the public-link tunnel without the QR dialog's Cloudflare chip, so the rig
             // can test it. am start ... --es dbg tunnel --ez on true
             "tunnel" -> vm.setPublicLink(intent.getBooleanExtra("on", true))
@@ -467,7 +443,7 @@ private fun RadioApp(
             } else {
                 (vm::askToCalibrate).takeIf { vm.calibrationOffered }
             },
-            calibrationRunning = vm.calibrationState is tech.capullo.audio.calibration.SyncCalibrator.State.Running,
+            calibrationRunning = vm.calibrationState is tech.capullo.audio.calibration.CalibrationState.Running,
             onStartFresh = (vm::startFreshCalibration).takeIf { isBroadcasting },
             calibrationStatus = tech.capullo.audio.ui.calibrationStatusText(vm.calibrationState),
             levelReport = vm.calibrationState.levelReport,
