@@ -459,6 +459,7 @@ class PlaybackService : Service() {
         }
         val probes = snapserver?.probes?.takeIf { pcmSink != null }
             ?: return calHost.refuse("this phone does not broadcast: its broadcaster runs the calibration")
+        if (!_state.value.isPlaying) return calHost.refuse(BROADCAST_PAUSED)
         calHost.start(scope, probes, askedBy)
     }
 
@@ -492,7 +493,8 @@ class PlaybackService : Service() {
      * The requests in [groups] this broadcaster has not answered yet: each is answered once, run
      * or refused, and the answer goes to every client in the stream metadata. Refused while the
      * stream is locked (a client may then touch only its own card, and the run mutes and
-     * rewrites every speaker), while a run is going on, and without the microphone permission.
+     * rewrites every speaker), while a run is going on, without the microphone permission, and
+     * while the broadcast is paused ([BROADCAST_PAUSED]).
      */
     private fun answerCalibrationRequests(groups: List<tech.capullo.audio.snapcast.Group>) {
         if (_state.value.broadcastMode != BroadcastMode.QUANTUMCAST || calOfferJob == null) return
@@ -505,6 +507,7 @@ class PlaybackService : Service() {
                 calHost.isRunning -> "a calibration is already running"
                 checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
                     android.content.pm.PackageManager.PERMISSION_GRANTED -> "it has no microphone permission"
+                !_state.value.isPlaying -> BROADCAST_PAUSED
                 else -> null
             }
             Log.i(TAG_CAL, "calibration asked by $who ($id): ${refused ?: "it runs"}")
@@ -846,6 +849,12 @@ class PlaybackService : Service() {
         /** Calibration logs go under the LIBRARY's tag, not this service's, so one
          *  `logcat -s Calibration` shows the host's lines and this service's together. */
         private const val TAG_CAL = "Calibration"
+
+        /** Why a paused broadcaster does not calibrate, on its own sheet and in its answer to a
+         *  phone that asks: no PCM carries the probes, and 30 s into a pause this phone's own
+         *  client, the reference speaker, has left the server (scheduleSpeakerRelease).
+         *  Telecloud says the same words. */
+        private const val BROADCAST_PAUSED = "the broadcast is paused"
 
         /** How often a boosted client re-checks its lease. Short relative to the lease so the
          *  volume comes back promptly when a calibrating server stops renewing. */
